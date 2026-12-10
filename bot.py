@@ -1090,6 +1090,7 @@ async def cmd_start(_, message: Message):
         "• `/search <naam>` — RWA + PW dono me batch dhoondho\n"
         "• `/search pw lakshya` ya `/search rwa ssc` — Specific search\n"
         "• `/testpw` — PW Cloudflare & proxy check\n"
+        "• `/testedu` — EduLearnX API probe\n"
         "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
         "• `/mode all|video|pdf` — Media filter\n"
         "• `/setfooter <text|off>` — Caption footer\n"
@@ -1203,6 +1204,38 @@ async def cmd_scan(_, message: Message):
     buf.name = "scan_report.txt"
     await msg.delete()
     await message.reply_document(buf, caption="Ye report file mujhe bhej dena.")
+
+
+@app.on_message(filters.command("testedu") & owner_only())
+async def cmd_testedu(_, message: Message):
+    msg = await message.reply_text("🧪 Probing edulearnx APIs...")
+    base = "https://edulearnx-yunj.zai-ai.site"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0",
+        "Referer": f"{base}/",
+        "Origin": base,
+    }
+    out = []
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25.0) as c:
+        for path in ("/api/site-config", "/api/batches", "/pwelites-engine.js?v=47"):
+            try:
+                r = await c.get(base + path)
+                out.append(f"=== {path} (HTTP {r.status_code}) ===")
+                if "engine.js" in path:
+                    apis = sorted(set(re.findall(r'/api/[a-zA-Z0-9_\-/${}?&=]+', r.text)))
+                    hdrs = sorted(set(re.findall(r'["\'](x-[a-zA-Z0-9\-]+|authorization|token|lock[^"\']*)["\']', r.text, re.I)))
+                    out.append("APIs: " + ", ".join(apis[:40]))
+                    out.append("Headers/Keys: " + ", ".join(hdrs[:30]))
+                    out.append(r.text[:2500])
+                else:
+                    out.append(r.text[:2000])
+            except Exception as e:
+                out.append(f"=== {path} ERROR: {e} ===")
+
+    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
+    buf.name = "edu_probe.txt"
+    await msg.delete()
+    await message.reply_document(buf, caption="Ye edu_probe.txt file mujhe bhej dena.")
 
 
 @app.on_message(filters.command("setchat") & owner_only())
