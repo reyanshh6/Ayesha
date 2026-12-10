@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v2.2 (RWA + PW) Running!")
+        self.wfile.write(b"StudyBee Bot v2.3 (RWA + PW EduLearnX) Running!")
 
     def log_message(self, format, *args):
         return
@@ -179,12 +179,13 @@ async def stream_download(url: str, dest_path: str, progress_cb=None) -> bool:
 async def download_video(
     video_info: dict, out_path: str, dl_progress_cb=None
 ) -> tuple[bool, str, str]:
-    """Returns (ok, fallback_url, reason)"""
     provider = (video_info.get("provider") or "").lower()
     watch_url = video_info.get("watch_url") or ""
+    clear_key = (video_info.get("clear_key") or "").strip()
 
     if provider == "youtube" and video_info.get("youtubeId"):
-        yt_url = f"https://www.youtube.com/watch?v={video_info['youtubeId']}"
+        yt_id = video_info["youtubeId"]
+        yt_url = f"https://www.youtube.com/watch?v={yt_id}"
         cmd = [
             "yt-dlp",
             "-q",
@@ -210,16 +211,28 @@ async def download_video(
 
     lower_url = url.lower()
 
-    # Fast 403 check for PW CloudFront .mpd / protected manifests
-    if ".mpd" in lower_url or "cloudfront.net" in lower_url:
-        try:
-            r = await get_media_http().get(
-                url, headers={"Range": "bytes=0-100"}, timeout=10.0
-            )
-            if r.status_code in (401, 403):
-                return False, watch_url or url, "403_protected"
-        except Exception:
-            pass
+    # If ClearKey DRM is present, decrypt directly with ffmpeg
+    if clear_key:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,http,https,tcp,tls,crypto",
+            "-cenc_decryption_key",
+            clear_key,
+            "-i",
+            url,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            out_path,
+        ]
+        code, _ = await run_cmd(cmd)
+        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            return True, "", ""
 
     if ".m3u8" in lower_url or ".mpd" in lower_url:
         yt_cmd = [
@@ -229,9 +242,9 @@ async def download_video(
             "-N",
             "8",
             "--retries",
-            "4",
+            "5",
             "--fragment-retries",
-            "4",
+            "5",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -244,9 +257,6 @@ async def download_video(
 
         if stop_current_event.is_set():
             return False, watch_url or url, "stopped"
-
-        if "403" in stderr:
-            return False, watch_url or url, "403_protected"
 
         cmd = [
             "ffmpeg",
@@ -268,7 +278,9 @@ async def download_video(
         code, _ = await run_cmd(cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return True, "", ""
-        return False, watch_url or url, "stream_failed"
+
+        reason = "403_protected" if "403" in stderr else "stream_failed"
+        return False, watch_url or url, reason
 
     ok = await stream_download(url, out_path, progress_cb=dl_progress_cb)
     return (True, "", "") if ok else (False, watch_url or url, "dl_failed")
@@ -567,7 +579,7 @@ async def upload_single_lesson(
             vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
             vid_path = os.path.join(job_dir, vid_name)
 
-            await safe_edit(status_msg, f"{header}\n\n⬇️ Video check/download ho rahi hai...")
+            await safe_edit(status_msg, f"{header}\n\n⬇️ Video download ho rahi hai...")
             dl_cb = make_progress_updater(status_msg, header, "⬇️ **Downloading Video...**")
             ok, fallback_url, reason = await download_video(
                 video_info, vid_path, dl_progress_cb=dl_cb
@@ -619,29 +631,6 @@ async def upload_single_lesson(
                         progress=up_cb,
                         **thread_kw,
                     )
-            elif reason == "403_protected" and video_info.get("watch_url"):
-                watch_kb = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("▶️ Watch Lecture", url=video_info["watch_url"])]]
-                )
-                thumb_path = await prepare_thumb(thumb_url, job_dir)
-                if thumb_path:
-                    await safe_call(
-                        client.send_photo,
-                        chat_id=dest_chat,
-                        photo=thumb_path,
-                        caption=caption,
-                        reply_markup=watch_kb,
-                        **thread_kw,
-                    )
-                else:
-                    await safe_call(
-                        client.send_message,
-                        chat_id=dest_chat,
-                        text=caption,
-                        reply_markup=watch_kb,
-                        disable_web_page_preview=True,
-                        **thread_kw,
-                    )
             else:
                 lesson_failed = True
                 await safe_call(
@@ -655,7 +644,7 @@ async def upload_single_lesson(
             if os.path.exists(vid_path):
                 os.remove(vid_path)
 
-        # 2. PDFs (Class Notes + DPP PDFs)
+        # 2. PDFs
         if want_pdf:
             for p_idx, pdf in enumerate(pdfs, start=1):
                 if stop_current_event.is_set():
@@ -1081,35 +1070,25 @@ def platforms_keyboard():
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
     await message.reply_text(
-        "🚀 **StudyBee Pro Uploader v2.2 (RWA + PW) Ready!**\n\n"
+        "🚀 **StudyBee Pro Uploader v2.3 (RWA + PW EduLearnX) Ready!**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
         f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`\n\n"
         "**Commands:**\n"
         "• `/search <naam>` — RWA + PW dono me batch dhoondho\n"
-        "• `/search pw lakshya` ya `/search rwa ssc` — Specific search\n"
-        "• `/testpw` — PW Cloudflare & proxy check\n"
-        "• `/testedu` — EduLearnX API probe\n"
+        "• `/search pw manzil` ya `/search rwa ssc` — Specific search\n"
+        "• `/testedu` — EduLearnX full chain test\n"
         "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
         "• `/mode all|video|pdf` — Media filter\n"
         "• `/setfooter <text|off>` — Caption footer\n"
         "• `/topics on|off` — Supergroup Topics mode\n"
         "• `/watched` / `/checknow` / `/watchinterval <h>`\n"
         "• `/queue` / `/clearqueue` / `/retry`\n"
-        "• `/stop` / `/stopall` — Upload roko\n"
-        "• `/scan <url>` — Nayi website scan karke report bhejo\n\n"
+        "• `/stop` / `/stopall` — Upload roko\n\n"
         "Neeche se Platform chuno:",
         reply_markup=platforms_keyboard(),
     )
-
-
-@app.on_message(filters.command("testpw") & owner_only())
-async def cmd_testpw(_, message: Message):
-    msg = await message.reply_text("🧪 Testing PW (`stream.aryavidya.cc`) from Render...")
-    pw_api = get_client("pw")
-    res = await pw_api.test_connection()
-    await msg.edit_text(res)
 
 
 @app.on_message(filters.command("search") & owner_only())
@@ -1117,7 +1096,7 @@ async def cmd_search(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text(
-            "Use:\n• `/search lakshya` (RWA + PW dono)\n• `/search pw arjuna`\n• `/search rwa ssc`"
+            "Use:\n• `/search manzil` (RWA + PW dono)\n• `/search pw arjuna`\n• `/search rwa ssc`"
         )
         return
 
@@ -1162,6 +1141,39 @@ async def cmd_search(_, message: Message):
     )
 
 
+@app.on_message(filters.command("testedu") & owner_only())
+async def cmd_testedu(_, message: Message):
+    msg = await message.reply_text("🧪 Testing EduLearnX full batch → video resolve flow...")
+    pw_api = get_client("pw")
+    out = []
+    try:
+        batches = await pw_api.get_batches()
+        out.append(f"Batches count: {len(batches)}")
+        if batches:
+            b = next((x for x in batches if "manzil" in x["title"].lower()), batches[0])
+            out.append(f"Sample Batch: {b}")
+            subjs = await pw_api.get_subjects(b["id"])
+            out.append(f"Subjects ({len(subjs)}): {subjs[:3]}")
+            if subjs:
+                chaps = await pw_api.get_chapters(b["id"], subjs[0]["id"])
+                out.append(f"Chapters ({len(chaps)}): {chaps[:3]}")
+                if chaps:
+                    lessons = await pw_api.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
+                    out.append(f"Lessons ({len(lessons)}): {lessons[:2]}")
+                    if lessons:
+                        play = await pw_api.get_lesson_play(
+                            b["id"], lessons[0]["id"], subject_id=subjs[0]["id"], chapter_id=chaps[0]["id"]
+                        )
+                        out.append(f"Play/Resolve Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
+    except Exception as e:
+        out.append(f"Error: {e}")
+
+    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
+    buf.name = "edu_full_test.txt"
+    await msg.delete()
+    await message.reply_document(buf, caption="Ye EduLearnX full test report hai.")
+
+
 @app.on_message(filters.command("scan") & owner_only())
 async def cmd_scan(_, message: Message):
     parts = message.text.split(maxsplit=1)
@@ -1204,38 +1216,6 @@ async def cmd_scan(_, message: Message):
     buf.name = "scan_report.txt"
     await msg.delete()
     await message.reply_document(buf, caption="Ye report file mujhe bhej dena.")
-
-
-@app.on_message(filters.command("testedu") & owner_only())
-async def cmd_testedu(_, message: Message):
-    msg = await message.reply_text("🧪 Probing edulearnx APIs...")
-    base = "https://edulearnx-yunj.zai-ai.site"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0",
-        "Referer": f"{base}/",
-        "Origin": base,
-    }
-    out = []
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25.0) as c:
-        for path in ("/api/site-config", "/api/batches", "/pwelites-engine.js?v=47"):
-            try:
-                r = await c.get(base + path)
-                out.append(f"=== {path} (HTTP {r.status_code}) ===")
-                if "engine.js" in path:
-                    apis = sorted(set(re.findall(r'/api/[a-zA-Z0-9_\-/${}?&=]+', r.text)))
-                    hdrs = sorted(set(re.findall(r'["\'](x-[a-zA-Z0-9\-]+|authorization|token|lock[^"\']*)["\']', r.text, re.I)))
-                    out.append("APIs: " + ", ".join(apis[:40]))
-                    out.append("Headers/Keys: " + ", ".join(hdrs[:30]))
-                    out.append(r.text[:2500])
-                else:
-                    out.append(r.text[:2000])
-            except Exception as e:
-                out.append(f"=== {path} ERROR: {e} ===")
-
-    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
-    buf.name = "edu_probe.txt"
-    await msg.delete()
-    await message.reply_document(buf, caption="Ye edu_probe.txt file mujhe bhej dena.")
 
 
 @app.on_message(filters.command("setchat") & owner_only())
@@ -1499,7 +1479,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
             return
         await cb.answer("Batches load ho rahe hain...")
         items = await ensure_batches(platform, force=True)
-        tip = "\n\n💡 PW me 19,000+ batches hain—seedha `/search pw <naam>` use karna sabse fast rahega." if platform == "pw" else ""
+        tip = "\n\n💡 Seedha `/search pw <naam>` use karna sabse fast rahega." if platform == "pw" else ""
         await safe_edit(
             cb.message,
             f"📚 **{info['name']} — {len(items)} Batches (Page 1):**{tip}",
@@ -1687,7 +1667,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v2.2 (RWA + PW) Started!")
+    print("StudyBee Pro Bot v2.3 (RWA + PW EduLearnX) Started!")
     await idle()
     worker.cancel()
     watcher.cancel()
