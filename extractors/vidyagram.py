@@ -245,13 +245,12 @@ class VidyagramClient:
             out_lessons.append(
                 {
                     "id": lid,
-                    "title": f"📄 {title}",
+                    "title": title,
                     "durationSeconds": 0,
                     "thumbnailUrl": "",
                 }
             )
 
-        # Agar chapter ke andar bhi sub-folders hain (3rd level), toh unhe bhi kram se add karo
         if depth < 3:
             subfolders = sorted(
                 [f for f in (data.get("folders") or []) if isinstance(f, dict)],
@@ -282,7 +281,6 @@ class VidyagramClient:
             return []
 
         subj_path = self.path_map.get(f"{course_id}:{subject_id}")
-        # Agar chapter_id direct subject_id ke barabar hai toh nested folders dobara traverse mat karo
         max_depth = 0 if (subj_path is not None and ch_path == subj_path) else 3
 
         lessons: list[dict] = []
@@ -302,7 +300,6 @@ class VidyagramClient:
         ctx = self.lesson_ctx.get(f"{course_id}:{lesson_id}") or {}
         title = ctx.get("title") or f"Lesson {lesson_id}"
 
-        # 1. Standalone PDF
         if lesson_id.startswith("p:") or ctx.get("type") == "pdf":
             pdf_id = ctx.get("pdf_id") or lesson_id.split(":", 1)[-1]
             res = await self._get_json(
@@ -321,7 +318,6 @@ class VidyagramClient:
                 "pdfs": [{"title": title, "url": pdf_url}],
             }
 
-        # 2. Video Class + Attached Class PDFs
         vid_id = ctx.get("video_id") or (
             lesson_id.split(":", 1)[-1] if ":" in lesson_id else lesson_id
         )
@@ -355,7 +351,6 @@ class VidyagramClient:
                     if yt_id:
                         video_obj = {"provider": "youtube", "youtubeId": yt_id}
                     elif ".m3u8" in stream_url.lower():
-                        # BunnyCDN token ko child .m3u8 aur .ts segments me pass karne ke liye hlsproxy.php zaruri hai
                         encoded_m3u8 = urllib.parse.quote(stream_url, safe="")
                         proxied_url = f"{BASE_URL}/hlsproxy.php?url={encoded_m3u8}"
                         video_obj = {"provider": "url", "url": proxied_url}
