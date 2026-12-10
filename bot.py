@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v2.3 (RWA + PW EduLearnX) Running!")
+        self.wfile.write(b"StudyBee Bot v2.4 (RWA + Vidyagram) Running!")
 
     def log_message(self, format, *args):
         return
@@ -181,7 +181,6 @@ async def download_video(
 ) -> tuple[bool, str, str]:
     provider = (video_info.get("provider") or "").lower()
     watch_url = video_info.get("watch_url") or ""
-    clear_key = (video_info.get("clear_key") or "").strip()
 
     if provider == "youtube" and video_info.get("youtubeId"):
         yt_id = video_info["youtubeId"]
@@ -211,30 +210,7 @@ async def download_video(
 
     lower_url = url.lower()
 
-    # If ClearKey DRM is present, decrypt directly with ffmpeg
-    if clear_key:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file,http,https,tcp,tls,crypto",
-            "-cenc_decryption_key",
-            clear_key,
-            "-i",
-            url,
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            out_path,
-        ]
-        code, _ = await run_cmd(cmd)
-        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, "", ""
-
-    if ".m3u8" in lower_url or ".mpd" in lower_url:
+    if ".m3u8" in lower_url or ".mpd" in lower_url or "hlsproxy.php" in lower_url:
         yt_cmd = [
             "yt-dlp",
             "-q",
@@ -568,7 +544,8 @@ async def upload_single_lesson(
     if ensure_header_cb:
         await ensure_header_cb()
 
-    job_dir = os.path.join(DOWNLOAD_ROOT, f"job_{course_id}_{lesson_id}")
+    safe_lid = sanitize_filename(lesson_id, max_len=30)
+    job_dir = os.path.join(DOWNLOAD_ROOT, f"job_{course_id}_{safe_lid}")
     os.makedirs(job_dir, exist_ok=True)
     thread_kw = {"message_thread_id": thread_id} if thread_id else {}
     lesson_failed = False
@@ -1070,15 +1047,15 @@ def platforms_keyboard():
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
     await message.reply_text(
-        "🚀 **StudyBee Pro Uploader v2.3 (RWA + PW EduLearnX) Ready!**\n\n"
+        "🚀 **StudyBee Pro Uploader v2.4 (RWA + Vidyagram) Ready!**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
         f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`\n\n"
         "**Commands:**\n"
-        "• `/search <naam>` — RWA + PW dono me batch dhoondho\n"
-        "• `/search pw manzil` ya `/search rwa ssc` — Specific search\n"
-        "• `/testedu` — EduLearnX full chain test\n"
+        "• `/search <naam>` — RWA + Vidyagram dono me batch dhoondho\n"
+        "• `/search vg aditya` ya `/search rwa ssc` — Specific search\n"
+        "• `/testvg` — Vidyagram full chain test\n"
         "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
         "• `/mode all|video|pdf` — Media filter\n"
         "• `/setfooter <text|off>` — Caption footer\n"
@@ -1096,17 +1073,19 @@ async def cmd_search(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text(
-            "Use:\n• `/search manzil` (RWA + PW dono)\n• `/search pw arjuna`\n• `/search rwa ssc`"
+            "Use:\n• `/search aditya` (RWA + Vidyagram dono)\n• `/search vg railway`\n• `/search rwa ssc`"
         )
         return
 
     raw_q = parts[1].strip()
     tokens = raw_q.split(maxsplit=1)
-    if len(tokens) == 2 and tokens[0].lower() in ("rwa", "pw"):
-        target_platforms = [tokens[0].lower()]
+    prefix = tokens[0].lower() if len(tokens) == 2 else ""
+
+    if prefix in ("rwa", "vidyagram", "vg"):
+        target_platforms = ["vidyagram" if prefix == "vg" else prefix]
         q = tokens[1].strip().lower()
     else:
-        target_platforms = ["rwa", "pw"]
+        target_platforms = [k for k, v in PLATFORMS.items() if v["active"]]
         q = raw_q.lower()
 
     status = await message.reply_text(f"🔍 Searching `{q}` ...")
@@ -1117,8 +1096,8 @@ async def cmd_search(_, message: Message):
         items = await ensure_batches(pf)
         matches = [b for b in items if q in (b.get("title") or "").lower()]
         total_found += len(matches)
-        limit = 15 if len(target_platforms) == 1 else (6 if pf == "rwa" else 10)
-        tag = pf.upper()
+        limit = 15 if len(target_platforms) == 1 else 8
+        tag = "VG" if pf == "vidyagram" else pf.upper()
         for b in matches[:limit]:
             bid = b.get("id", "")
             btitle = (b.get("title") or f"Batch {bid}")[:48]
@@ -1141,37 +1120,37 @@ async def cmd_search(_, message: Message):
     )
 
 
-@app.on_message(filters.command("testedu") & owner_only())
-async def cmd_testedu(_, message: Message):
-    msg = await message.reply_text("🧪 Testing EduLearnX full batch → video resolve flow...")
-    pw_api = get_client("pw")
+@app.on_message(filters.command("testvg") & owner_only())
+async def cmd_testvg(_, message: Message):
+    msg = await message.reply_text("🧪 Testing Vidyagram full chain...")
+    vg = get_client("vidyagram")
     out = []
     try:
-        batches = await pw_api.get_batches()
-        out.append(f"Batches count: {len(batches)}")
+        batches = await vg.get_batches()
+        out.append(f"Batches: {len(batches)}")
         if batches:
-            b = next((x for x in batches if "manzil" in x["title"].lower()), batches[0])
+            b = batches[0]
             out.append(f"Sample Batch: {b}")
-            subjs = await pw_api.get_subjects(b["id"])
+            subjs = await vg.get_subjects(b["id"])
             out.append(f"Subjects ({len(subjs)}): {subjs[:3]}")
             if subjs:
-                chaps = await pw_api.get_chapters(b["id"], subjs[0]["id"])
+                chaps = await vg.get_chapters(b["id"], subjs[0]["id"])
                 out.append(f"Chapters ({len(chaps)}): {chaps[:3]}")
                 if chaps:
-                    lessons = await pw_api.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
+                    lessons = await vg.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
                     out.append(f"Lessons ({len(lessons)}): {lessons[:2]}")
                     if lessons:
-                        play = await pw_api.get_lesson_play(
+                        play = await vg.get_lesson_play(
                             b["id"], lessons[0]["id"], subject_id=subjs[0]["id"], chapter_id=chaps[0]["id"]
                         )
-                        out.append(f"Play/Resolve Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
+                        out.append(f"Play Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
     except Exception as e:
         out.append(f"Error: {e}")
 
     buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
-    buf.name = "edu_full_test.txt"
+    buf.name = "vg_test.txt"
     await msg.delete()
-    await message.reply_document(buf, caption="Ye EduLearnX full test report hai.")
+    await message.reply_document(buf, caption="Vidyagram full test report")
 
 
 @app.on_message(filters.command("scan") & owner_only())
@@ -1479,10 +1458,9 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
             return
         await cb.answer("Batches load ho rahe hain...")
         items = await ensure_batches(platform, force=True)
-        tip = "\n\n💡 Seedha `/search pw <naam>` use karna sabse fast rahega." if platform == "pw" else ""
         await safe_edit(
             cb.message,
-            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**{tip}",
+            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**",
             reply_markup=build_batches_kb(platform, items, 0),
         )
         return
@@ -1593,6 +1571,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         await ensure_batches(platform)
         batch_title = (batches_by_id.get(platform, {}).get(course_id) or {}).get("title", f"Batch {course_id}")
         dest_chat = db.get_batch_chat(platform, course_id)
+        tag = "VG" if platform == "vidyagram" else platform.upper()
 
         if act == "qb":
             pos = await enqueue_job(
@@ -1602,7 +1581,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "course_id": course_id,
                     "batch_title": batch_title,
                     "chat_id": dest_chat,
-                    "label": f"[{platform.upper()}] Batch: {batch_title[:40]}",
+                    "label": f"[{tag}] Batch: {batch_title[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
@@ -1624,7 +1603,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "batch_title": batch_title,
                     "subject": subj,
                     "chat_id": dest_chat,
-                    "label": f"[{platform.upper()}] Subject: {(subj.get('title') or subject_id)[:40]}",
+                    "label": f"[{tag}] Subject: {(subj.get('title') or subject_id)[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
@@ -1654,7 +1633,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "chapter_id": chapter_id,
                     "chapter_title": ch_title,
                     "chat_id": dest_chat,
-                    "label": f"[{platform.upper()}] Chapter: {ch_title[:40]}",
+                    "label": f"[{tag}] Chapter: {ch_title[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
@@ -1667,7 +1646,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v2.3 (RWA + PW EduLearnX) Started!")
+    print("StudyBee Pro Bot v2.4 (RWA + Vidyagram) Started!")
     await idle()
     worker.cancel()
     watcher.cancel()
