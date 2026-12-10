@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v2.4 (RWA + Vidyagram) Running!")
+        self.wfile.write(b"StudyBee Bot v3.0 Pro Pipeline Running!")
 
     def log_message(self, format, *args):
         return
@@ -178,9 +178,8 @@ async def stream_download(url: str, dest_path: str, progress_cb=None) -> bool:
 
 async def download_video(
     video_info: dict, out_path: str, dl_progress_cb=None
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str]:
     provider = (video_info.get("provider") or "").lower()
-    watch_url = video_info.get("watch_url") or ""
 
     if provider == "youtube" and video_info.get("youtubeId"):
         yt_id = video_info["youtubeId"]
@@ -190,7 +189,7 @@ async def download_video(
             "-q",
             "--no-warnings",
             "-N",
-            "8",
+            "4",
             "-f",
             "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
             "--merge-output-format",
@@ -199,48 +198,32 @@ async def download_video(
             out_path,
             yt_url,
         ]
-        code, _ = await run_cmd(cmd)
+        code, err = await run_cmd(cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, "", ""
-        return False, watch_url or yt_url, "yt_failed"
+            return True, ""
+        return False, err[:200] or "YouTube download failed"
 
     url = video_info.get("url") or ""
     if not url:
-        return False, watch_url, "no_url"
+        return False, "No video URL"
 
     lower_url = url.lower()
 
+    # Fast single-process ffmpeg remux for HLS/DASH streams (ideal for Render 512MB RAM)
     if ".m3u8" in lower_url or ".mpd" in lower_url or "hlsproxy.php" in lower_url:
-        yt_cmd = [
-            "yt-dlp",
-            "-q",
-            "--no-warnings",
-            "-N",
-            "8",
-            "--retries",
-            "5",
-            "--fragment-retries",
-            "5",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_path,
-            url,
-        ]
-        code, stderr = await run_cmd(yt_cmd)
-        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, "", ""
-
-        if stop_current_event.is_set():
-            return False, watch_url or url, "stopped"
-
-        cmd = [
+        ff_cmd = [
             "ffmpeg",
             "-y",
             "-loglevel",
             "error",
             "-protocol_whitelist",
             "file,http,https,tcp,tls,crypto",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
             "-i",
             url,
             "-c",
@@ -251,15 +234,38 @@ async def download_video(
             "+faststart",
             out_path,
         ]
-        code, _ = await run_cmd(cmd)
+        code, ff_err = await run_cmd(ff_cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, "", ""
+            return True, ""
 
-        reason = "403_protected" if "403" in stderr else "stream_failed"
-        return False, watch_url or url, reason
+        if stop_current_event.is_set():
+            return False, "Stopped"
+
+        # Fallback to yt-dlp with 4 lightweight threads
+        yt_cmd = [
+            "yt-dlp",
+            "-q",
+            "--no-warnings",
+            "-N",
+            "4",
+            "--retries",
+            "4",
+            "--fragment-retries",
+            "4",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_path,
+            url,
+        ]
+        code, yt_err = await run_cmd(yt_cmd)
+        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            return True, ""
+
+        return False, (yt_err or ff_err)[:200] or "HLS stream failed"
 
     ok = await stream_download(url, out_path, progress_cb=dl_progress_cb)
-    return (True, "", "") if ok else (False, watch_url or url, "dl_failed")
+    return (True, "") if ok else (False, "Direct download failed")
 
 
 async def prepare_thumb(thumb_url: str | None, work_dir: str) -> str | None:
@@ -342,7 +348,7 @@ def make_progress_updater(status_msg: Message | None, header: str, action_label:
     return callback
 
 
-# ---------- Topics & Pinned Index ----------
+# ---------- Topics & Silent Pinned Index ----------
 async def get_or_create_topic(
     client: Client,
     dest_chat: int,
@@ -366,7 +372,7 @@ async def get_or_create_topic(
         )
         thread_id = int(topic.id)
         db.data["topics"][tkey] = thread_id
-        await db.save(client)
+        await db.save(client, force=True)
         return thread_id
     except Exception as e:
         print(f"[Topics] Failed in {dest_chat}: {e}")
@@ -451,10 +457,153 @@ async def update_pinned_index(
         print(f"[Index] Failed: {e}")
 
 
-# ---------- Core Lesson Uploader ----------
-async def upload_single_lesson(
-    client: Client,
+# ---------- 3-Step Fresh-Link Fetch & Download ----------
+async def prepare_lesson_bundle(
     api,
+    course_id: str,
+    subject_id: str,
+    chapter_id: str,
+    lesson: dict,
+    idx: int,
+    mode: str,
+) -> dict:
+    """
+    Fetches fresh signed URLs and downloads video + PDFs locally.
+    Retries up to 3 times with fresh API calls before marking failed.
+    """
+    lesson_id = str(lesson.get("id", ""))
+    lesson_title = lesson.get("title") or f"Lesson {idx}"
+    safe_lid = sanitize_filename(lesson_id, max_len=28)
+    job_dir = os.path.join(DOWNLOAD_ROOT, f"job_{course_id}_{safe_lid}")
+    last_reason = "Unknown error"
+
+    for attempt in range(1, 4):
+        if stop_current_event.is_set():
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return {"status": "stopped"}
+
+        shutil.rmtree(job_dir, ignore_errors=True)
+        os.makedirs(job_dir, exist_ok=True)
+
+        try:
+            raw_play = await api.get_lesson_play(
+                course_id, lesson_id, subject_id=subject_id, chapter_id=chapter_id
+            )
+        except TypeError:
+            raw_play = await api.get_lesson_play(course_id, lesson_id)
+
+        play_data = raw_play
+        if (
+            isinstance(raw_play, dict)
+            and isinstance(raw_play.get("data"), dict)
+            and not raw_play.get("video")
+        ):
+            play_data = raw_play["data"]
+
+        if not isinstance(play_data, dict) or raw_play.get("_error"):
+            last_reason = str(raw_play.get("_error") if isinstance(raw_play, dict) else "Empty play API")
+            if attempt < 3:
+                await asyncio.sleep(3 * attempt)
+                continue
+            break
+
+        video_info = play_data.get("video") or {}
+        pdfs = play_data.get("pdfs") or []
+
+        has_video = bool(video_info.get("url") or video_info.get("youtubeId"))
+        has_pdf = any(p.get("url") for p in pdfs if isinstance(p, dict))
+
+        if not has_video and not has_pdf:
+            last_reason = "No video/pdf links in response"
+            if attempt < 3:
+                await asyncio.sleep(3 * attempt)
+                continue
+            break
+
+        want_video = mode in ("all", "video") and has_video
+        want_pdf = mode in ("all", "pdf") and has_pdf
+        if not want_video and not want_pdf:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return {"status": "filtered"}
+
+        vid_path = None
+        vid_name = ""
+        dur, w, h = 0, 0, 0
+        thumb_path = None
+        attempt_ok = True
+
+        # 1. Video Download
+        if want_video:
+            vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
+            vid_path = os.path.join(job_dir, vid_name)
+            ok, err_msg = await download_video(video_info, vid_path)
+            if not ok:
+                attempt_ok = False
+                last_reason = f"Video failed: {err_msg}"
+            else:
+                thumb_url = play_data.get("thumbnailUrl") or lesson.get("thumbnailUrl")
+                thumb_path = await prepare_thumb(thumb_url, job_dir)
+                dur, w, h = await get_video_meta(vid_path)
+                if dur == 0:
+                    dur = int(
+                        play_data.get("durationSeconds")
+                        or lesson.get("durationSeconds")
+                        or 0
+                    )
+
+        # 2. PDFs Download
+        downloaded_pdfs = []
+        if attempt_ok and want_pdf:
+            for p_idx, pdf in enumerate(pdfs, start=1):
+                if stop_current_event.is_set():
+                    attempt_ok = False
+                    break
+                pdf_url = pdf.get("url")
+                if not pdf_url:
+                    continue
+                pdf_title = pdf.get("title") or lesson_title
+                suffix = f"_part{p_idx}" if len(pdfs) > 1 else ""
+                pdf_filename = f"{idx:02d}_{sanitize_filename(pdf_title)}{suffix}.pdf"
+                pdf_path = os.path.join(job_dir, pdf_filename)
+
+                ok_pdf = await stream_download(pdf_url, pdf_path)
+                if not ok_pdf:
+                    attempt_ok = False
+                    last_reason = f"PDF failed: {pdf_title}"
+                    break
+                downloaded_pdfs.append(
+                    {
+                        "path": pdf_path,
+                        "filename": pdf_filename,
+                        "title": pdf_title,
+                    }
+                )
+
+        if attempt_ok:
+            return {
+                "status": "ready",
+                "job_dir": job_dir,
+                "vid_path": vid_path,
+                "vid_name": vid_name,
+                "vid_raw_url": video_info.get("url") or "",
+                "dur": dur,
+                "w": w,
+                "h": h,
+                "thumb_path": thumb_path,
+                "pdfs": downloaded_pdfs,
+            }
+
+        shutil.rmtree(job_dir, ignore_errors=True)
+        if attempt < 3 and not stop_current_event.is_set():
+            await asyncio.sleep(4 * attempt)
+
+    shutil.rmtree(job_dir, ignore_errors=True)
+    return {"status": "failed", "reason": last_reason}
+
+
+# ---------- Clean Channel Uploader ----------
+async def upload_prepared_bundle(
+    client: Client,
     status_msg: Message | None,
     dest_chat: int,
     platform: str,
@@ -468,227 +617,86 @@ async def upload_single_lesson(
     idx: int,
     total: int,
     thread_id: int | None,
+    bundle: dict,
     ensure_header_cb=None,
-    debug_state: dict | None = None,
 ) -> bool:
     lesson_id = str(lesson.get("id", ""))
     lesson_title = lesson.get("title") or f"Lesson {idx}"
-    mode = db.data["settings"].get("mode", "all")
+    job_dir = bundle.get("job_dir")
+    thread_kw = {"message_thread_id": thread_id} if thread_id else {}
 
     header = (
-        f"⏳ **Lesson ({idx}/{total})**\n"
-        f"📚 {batch_title[:45]}\n"
-        f"📖 {subject_title[:45]} → 📂 {chapter_title[:40]}\n"
-        f"🎬 {lesson_title[:80]}"
+        f"⚡ **Pipeline Active ({idx}/{total})**\n"
+        f"📚 {batch_title[:42]}\n"
+        f"📖 {subject_title[:40]} → 📂 {chapter_title[:36]}\n"
+        f"🎬 `{idx:02d}. {lesson_title[:65]}`"
     )
-    await safe_edit(status_msg, f"{header}\n\n🔍 Links fetch ho rahe hain...")
 
     try:
-        raw_play = await api.get_lesson_play(
-            course_id, lesson_id, subject_id=subject_id, chapter_id=chapter_id
-        )
-    except TypeError:
-        raw_play = await api.get_lesson_play(course_id, lesson_id)
+        if ensure_header_cb:
+            await ensure_header_cb()
 
-    play_data = raw_play
-    if (
-        isinstance(raw_play, dict)
-        and isinstance(raw_play.get("data"), dict)
-        and not raw_play.get("video")
-    ):
-        play_data = raw_play["data"]
-
-    video_info = (play_data.get("video") or {}) if isinstance(play_data, dict) else {}
-    pdfs = (play_data.get("pdfs") or []) if isinstance(play_data, dict) else []
-
-    has_video = bool(
-        video_info.get("url") or video_info.get("youtubeId") or video_info.get("watch_url")
-    )
-    has_pdf = any(p.get("url") for p in pdfs if isinstance(p, dict))
-
-    if not isinstance(play_data, dict) or raw_play.get("_error") or (not has_video and not has_pdf):
-        if debug_state is not None and not debug_state.get("reported"):
-            debug_state["reported"] = True
-            snippet = json.dumps(raw_play, ensure_ascii=False)[:500]
-            await safe_call(
-                client.send_message,
-                OWNER_ID,
-                f"⚠️ **Play API Debug Alert ({platform.upper()})**\n"
-                f"Course: `{course_id}` | Lesson: `{lesson_id}`\n"
-                f"Title: `{lesson_title[:80]}`\n\n"
-                f"**Website Response:**\n`{snippet}`",
-            )
-        db.add_failed(
-            {
-                "platform": platform,
-                "course_id": course_id,
-                "batch_title": batch_title,
-                "subject_id": subject_id,
-                "subject_title": subject_title,
-                "chapter_id": chapter_id,
-                "chapter_title": chapter_title,
-                "lesson_id": lesson_id,
-                "lesson_title": lesson_title,
-                "chat_id": dest_chat,
-                "reason": str(raw_play.get("_error") or "No video/pdf in play response"),
-            }
-        )
-        await db.save(client)
-        return False
-
-    want_video = mode in ("all", "video") and has_video
-    want_pdf = mode in ("all", "pdf") and has_pdf
-    if not want_video and not want_pdf:
-        return False
-
-    if ensure_header_cb:
-        await ensure_header_cb()
-
-    safe_lid = sanitize_filename(lesson_id, max_len=30)
-    job_dir = os.path.join(DOWNLOAD_ROOT, f"job_{course_id}_{safe_lid}")
-    os.makedirs(job_dir, exist_ok=True)
-    thread_kw = {"message_thread_id": thread_id} if thread_id else {}
-    lesson_failed = False
-
-    try:
-        # 1. Video
-        if want_video:
-            vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
-            vid_path = os.path.join(job_dir, vid_name)
-
-            await safe_edit(status_msg, f"{header}\n\n⬇️ Video download ho rahi hai...")
-            dl_cb = make_progress_updater(status_msg, header, "⬇️ **Downloading Video...**")
-            ok, fallback_url, reason = await download_video(
-                video_info, vid_path, dl_progress_cb=dl_cb
-            )
-
-            if stop_current_event.is_set():
-                return False
-
-            raw_caption = (
+        # 1. Upload Video (Clean minimal caption)
+        vid_path = bundle.get("vid_path")
+        if vid_path and os.path.exists(vid_path):
+            size_mb = os.path.getsize(vid_path) / (1024 * 1024)
+            clean_caption = apply_footer(
                 f"🎬 **{idx:02d}. {lesson_title}**\n\n"
-                f"📂 Chapter: {chapter_title}\n"
-                f"📖 Subject: {subject_title}\n"
-                f"📚 Batch: {batch_title}"
+                f"📂 {chapter_title}  •  📖 {subject_title}\n"
+                f"📚 {batch_title}"
             )
-            caption = apply_footer(raw_caption)
-            thumb_url = play_data.get("thumbnailUrl") or lesson.get("thumbnailUrl")
-
-            if ok:
-                size_mb = os.path.getsize(vid_path) / (1024 * 1024)
-                if size_mb > 1990:
-                    await safe_call(
-                        client.send_message,
-                        dest_chat,
-                        f"⚠️ Video 2GB limit se badi hai ({size_mb:.0f} MB):\n{caption}\n🔗 {video_info.get('url', '')}",
-                        **thread_kw,
-                    )
-                else:
-                    thumb_path = await prepare_thumb(thumb_url, job_dir)
-                    dur, w, h = await get_video_meta(vid_path)
-                    if dur == 0:
-                        dur = int(
-                            play_data.get("durationSeconds")
-                            or lesson.get("durationSeconds")
-                            or 0
-                        )
-
-                    up_cb = make_progress_updater(status_msg, header, "⬆️ **Uploading Video...**")
-                    await safe_call(
-                        client.send_video,
-                        chat_id=dest_chat,
-                        video=vid_path,
-                        caption=caption,
-                        duration=dur,
-                        width=w,
-                        height=h,
-                        thumb=thumb_path,
-                        file_name=vid_name,
-                        supports_streaming=True,
-                        progress=up_cb,
-                        **thread_kw,
-                    )
-            else:
-                lesson_failed = True
+            if size_mb > 1990:
                 await safe_call(
                     client.send_message,
-                    dest_chat,
-                    f"▶️ **Video download fail (`/retry` available):**\n{caption}\n🔗 {fallback_url}",
-                    disable_web_page_preview=True,
+                    OWNER_ID,
+                    f"⚠️ **2GB Limit Skip:** `{lesson_title}` ({size_mb:.0f} MB)\n🔗 {bundle.get('vid_raw_url', '')}",
+                )
+            else:
+                up_cb = make_progress_updater(status_msg, header, "⬆️ **Uploading Video (Next lecture downloading in background)...**")
+                await safe_call(
+                    client.send_video,
+                    chat_id=dest_chat,
+                    video=vid_path,
+                    caption=clean_caption,
+                    duration=bundle.get("dur", 0),
+                    width=bundle.get("w", 0),
+                    height=bundle.get("h", 0),
+                    thumb=bundle.get("thumb_path"),
+                    file_name=bundle.get("vid_name") or "lecture.mp4",
+                    supports_streaming=True,
+                    progress=up_cb,
                     **thread_kw,
                 )
 
-            if os.path.exists(vid_path):
-                os.remove(vid_path)
+        # 2. Upload PDFs (Clean minimal caption)
+        for pitem in bundle.get("pdfs") or []:
+            if stop_current_event.is_set():
+                return False
+            ppath = pitem["path"]
+            if os.path.exists(ppath):
+                pdf_caption = apply_footer(
+                    f"📄 **{idx:02d}. {pitem['title']}**\n"
+                    f"📂 {chapter_title}  •  📖 {subject_title}"
+                )
+                await safe_call(
+                    client.send_document,
+                    chat_id=dest_chat,
+                    document=ppath,
+                    caption=pdf_caption,
+                    file_name=pitem["filename"],
+                    **thread_kw,
+                )
 
-        # 2. PDFs
-        if want_pdf:
-            for p_idx, pdf in enumerate(pdfs, start=1):
-                if stop_current_event.is_set():
-                    return False
-                pdf_url = pdf.get("url")
-                if not pdf_url:
-                    continue
-
-                pdf_title = pdf.get("title") or lesson_title
-                suffix = f"_part{p_idx}" if len(pdfs) > 1 else ""
-                pdf_filename = f"{idx:02d}_{sanitize_filename(pdf_title)}{suffix}.pdf"
-                pdf_path = os.path.join(job_dir, pdf_filename)
-
-                ok = await stream_download(pdf_url, pdf_path)
-                if ok:
-                    pdf_caption = apply_footer(
-                        f"📄 **PDF {idx:02d}:** {pdf_title}\n"
-                        f"📂 {chapter_title} | 📖 {subject_title}"
-                    )
-                    await safe_call(
-                        client.send_document,
-                        chat_id=dest_chat,
-                        document=pdf_path,
-                        caption=pdf_caption,
-                        file_name=pdf_filename,
-                        **thread_kw,
-                    )
-                    if os.path.exists(pdf_path):
-                        os.remove(pdf_path)
-                else:
-                    lesson_failed = True
-                    await safe_call(
-                        client.send_message,
-                        dest_chat,
-                        f"⚠️ PDF download fail: `{pdf_title}`\n🔗 {pdf_url}",
-                        **thread_kw,
-                    )
-    finally:
-        shutil.rmtree(job_dir, ignore_errors=True)
-
-    if stop_current_event.is_set():
-        return False
-
-    if lesson_failed:
-        db.add_failed(
-            {
-                "platform": platform,
-                "course_id": course_id,
-                "batch_title": batch_title,
-                "subject_id": subject_id,
-                "subject_title": subject_title,
-                "chapter_id": chapter_id,
-                "chapter_title": chapter_title,
-                "lesson_id": lesson_id,
-                "lesson_title": lesson_title,
-                "chat_id": dest_chat,
-                "reason": "Media download failed",
-            }
-        )
-    else:
         db.mark_done(platform, course_id, dest_chat, lesson_id)
         db.remove_failed(platform, course_id, lesson_id, dest_chat)
+        await db.save(client, force=False)
+        return True
+    finally:
+        if job_dir:
+            shutil.rmtree(job_dir, ignore_errors=True)
 
-    await db.save(client)
-    return not lesson_failed
 
-
+# ---------- Producer-Consumer Chapter Pipeline ----------
 async def process_chapter(
     client: Client,
     api,
@@ -702,7 +710,7 @@ async def process_chapter(
     chapter_id: str,
     chapter_title: str,
     topics_enabled: bool,
-    debug_state: dict,
+    job_failures: list[str],
 ) -> int:
     lessons = await api.get_lessons(course_id, subject_id, chapter_id)
     if not lessons:
@@ -721,6 +729,8 @@ async def process_chapter(
     )
     thread_kw = {"message_thread_id": thread_id} if thread_id else {}
     header_sent = {"done": False}
+    total = len(lessons)
+    mode = db.data["settings"].get("mode", "all")
 
     async def ensure_chapter_header():
         if header_sent["done"]:
@@ -729,10 +739,10 @@ async def process_chapter(
         header_msg = await safe_call(
             client.send_message,
             dest_chat,
-            f"📚 **Batch:** {batch_title}\n"
-            f"📖 **Subject:** {subject_title}\n"
-            f"📂 **Chapter:** {chapter_title}\n"
-            f"🆕 **Lessons:** {len(pending)} / {len(lessons)}",
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📂 **Chapter: {chapter_title}**\n"
+            f"📖 {subject_title}  •  🎬 {total} Lectures\n"
+            f"━━━━━━━━━━━━━━━━━━━━",
             **thread_kw,
         )
         jump_link = build_jump_link(dest_chat, header_msg.id, thread_id)
@@ -740,36 +750,99 @@ async def process_chapter(
             client, dest_chat, platform, course_id, batch_title, subject_title, chapter_title, jump_link
         )
 
+    # Buffer size 2: 1 uploading + 1 prefetched ready + 1 actively downloading
+    prefetch_q: asyncio.Queue = asyncio.Queue(maxsize=2)
     uploaded = 0
-    total = len(lessons)
-    for idx, lesson in pending:
-        if stop_current_event.is_set():
-            break
-        ok = await upload_single_lesson(
-            client,
-            api,
-            status_msg,
-            dest_chat,
-            platform,
-            course_id,
-            batch_title,
-            subject_id,
-            subject_title,
-            chapter_id,
-            chapter_title,
-            lesson,
-            idx,
-            total,
-            thread_id,
-            ensure_header_cb=ensure_chapter_header,
-            debug_state=debug_state,
-        )
-        if ok:
-            uploaded += 1
-        await asyncio.sleep(0.3)
 
-    if uploaded > 0:
-        await db.save(client, force=True)
+    async def producer():
+        try:
+            for idx, lesson in pending:
+                if stop_current_event.is_set():
+                    break
+                if prefetch_q.empty():
+                    await safe_edit(
+                        status_msg,
+                        f"⬇️ **Fetching & Downloading ({idx}/{total})...**\n"
+                        f"📂 {chapter_title[:45]}\n"
+                        f"🎬 `{idx:02d}. {(lesson.get('title') or '')[:65]}`",
+                    )
+                bundle = await prepare_lesson_bundle(
+                    api, course_id, subject_id, chapter_id, lesson, idx, mode
+                )
+                await prefetch_q.put((idx, lesson, bundle))
+        finally:
+            await prefetch_q.put(None)
+
+    prod_task = asyncio.create_task(producer())
+
+    try:
+        while True:
+            item = await prefetch_q.get()
+            if item is None:
+                break
+
+            idx, lesson, bundle = item
+            status = bundle.get("status")
+
+            if stop_current_event.is_set() or status == "stopped":
+                if bundle.get("job_dir"):
+                    shutil.rmtree(bundle["job_dir"], ignore_errors=True)
+                continue
+
+            if status == "filtered":
+                continue
+
+            if status == "failed":
+                reason = bundle.get("reason") or "Failed after 3 retries"
+                l_title = lesson.get("title") or f"Lesson {idx}"
+                db.add_failed(
+                    {
+                        "platform": platform,
+                        "course_id": course_id,
+                        "batch_title": batch_title,
+                        "subject_id": subject_id,
+                        "subject_title": subject_title,
+                        "chapter_id": chapter_id,
+                        "chapter_title": chapter_title,
+                        "lesson_id": str(lesson.get("id", "")),
+                        "lesson_title": l_title,
+                        "chat_id": dest_chat,
+                        "reason": reason,
+                    }
+                )
+                job_failures.append(f"• `{idx:02d}. {l_title[:45]}` ({reason[:45]})")
+                continue
+
+            ok = await upload_prepared_bundle(
+                client,
+                status_msg,
+                dest_chat,
+                platform,
+                course_id,
+                batch_title,
+                subject_id,
+                subject_title,
+                chapter_id,
+                chapter_title,
+                lesson,
+                idx,
+                total,
+                thread_id,
+                bundle,
+                ensure_header_cb=ensure_chapter_header,
+            )
+            if ok:
+                uploaded += 1
+    finally:
+        if not prod_task.done():
+            prod_task.cancel()
+        # Drain and clean any remaining prefetched temp files
+        while not prefetch_q.empty():
+            leftover = prefetch_q.get_nowait()
+            if leftover and isinstance(leftover[2], dict) and leftover[2].get("job_dir"):
+                shutil.rmtree(leftover[2]["job_dir"], ignore_errors=True)
+
+    await db.save(client, force=True)
     return uploaded
 
 
@@ -783,7 +856,7 @@ async def process_subject(
     batch_title: str,
     subject: dict,
     topics_enabled: bool,
-    debug_state: dict,
+    job_failures: list[str],
 ) -> int:
     subject_id = str(subject["id"])
     subject_title = subject.get("title") or f"Subject {subject_id}"
@@ -796,7 +869,16 @@ async def process_subject(
             if stop_current_event.is_set():
                 break
             count += await process_subject(
-                client, api, status_msg, dest_chat, platform, subject_id, subject_title, sub, topics_enabled, debug_state
+                client,
+                api,
+                status_msg,
+                dest_chat,
+                platform,
+                subject_id,
+                subject_title,
+                sub,
+                topics_enabled,
+                job_failures,
             )
         return count
 
@@ -817,7 +899,7 @@ async def process_subject(
             str(ch["id"]),
             ch.get("title") or f"Chapter {ch['id']}",
             topics_enabled,
-            debug_state,
+            job_failures,
         )
     return count
 
@@ -841,14 +923,14 @@ async def queue_worker(client: Client):
         status_msg: Message | None = None
         notify_chat = job.get("notify_chat", OWNER_ID)
         is_auto = job.get("is_auto", False)
-        debug_state = {"reported": False}
+        job_failures: list[str] = []
 
         try:
             if not is_auto:
                 status_msg = await safe_call(
                     client.send_message,
                     notify_chat,
-                    f"🚀 **Job Started:** {job['label']}\n🎯 Target Chat: `{job.get('chat_id', '')}`",
+                    f"🚀 **Pipeline Started:** {job['label']}\n🎯 Target Chat: `{job.get('chat_id', '')}`",
                 )
 
             jtype = job["type"]
@@ -857,12 +939,35 @@ async def queue_worker(client: Client):
             if jtype == "retry":
                 failed_list = list(db.data["failed"])
                 total = len(failed_list)
+                mode = db.data["settings"].get("mode", "all")
+
                 for i, fitem in enumerate(failed_list, start=1):
                     if stop_current_event.is_set():
                         break
                     api = get_client(fitem["platform"])
                     if not api:
                         continue
+
+                    await safe_edit(
+                        status_msg,
+                        f"🔁 **Retrying ({i}/{total})...**\n🎬 `{fitem['lesson_title'][:60]}`",
+                    )
+                    lesson_dict = {"id": fitem["lesson_id"], "title": fitem["lesson_title"]}
+                    bundle = await prepare_lesson_bundle(
+                        api,
+                        fitem["course_id"],
+                        fitem["subject_id"],
+                        fitem["chapter_id"],
+                        lesson_dict,
+                        i,
+                        mode,
+                    )
+                    if bundle.get("status") != "ready":
+                        job_failures.append(
+                            f"• `{fitem['lesson_title'][:45]}` ({bundle.get('reason', 'Failed')[:40]})"
+                        )
+                        continue
+
                     t_en = db.get_batch_topics(fitem["platform"], fitem["course_id"])
                     thread_id = await get_or_create_topic(
                         client,
@@ -873,9 +978,8 @@ async def queue_worker(client: Client):
                         fitem["subject_title"],
                         t_en,
                     )
-                    ok = await upload_single_lesson(
+                    ok = await upload_prepared_bundle(
                         client,
-                        api,
                         status_msg,
                         int(fitem["chat_id"]),
                         fitem["platform"],
@@ -885,11 +989,11 @@ async def queue_worker(client: Client):
                         fitem["subject_title"],
                         fitem["chapter_id"],
                         fitem["chapter_title"],
-                        {"id": fitem["lesson_id"], "title": fitem["lesson_title"]},
+                        lesson_dict,
                         i,
                         total,
                         thread_id,
-                        debug_state=debug_state,
+                        bundle,
                     )
                     if ok:
                         uploaded += 1
@@ -907,11 +1011,29 @@ async def queue_worker(client: Client):
                         if stop_current_event.is_set():
                             break
                         uploaded += await process_subject(
-                            client, api, status_msg, dest_chat, platform, course_id, batch_title, subj, topics_enabled, debug_state
+                            client,
+                            api,
+                            status_msg,
+                            dest_chat,
+                            platform,
+                            course_id,
+                            batch_title,
+                            subj,
+                            topics_enabled,
+                            job_failures,
                         )
                 elif jtype == "subject":
                     uploaded += await process_subject(
-                        client, api, status_msg, dest_chat, platform, course_id, batch_title, job["subject"], topics_enabled, debug_state
+                        client,
+                        api,
+                        status_msg,
+                        dest_chat,
+                        platform,
+                        course_id,
+                        batch_title,
+                        job["subject"],
+                        topics_enabled,
+                        job_failures,
                     )
                 elif jtype == "chapter":
                     uploaded += await process_chapter(
@@ -927,7 +1049,7 @@ async def queue_worker(client: Client):
                         job["chapter_id"],
                         job["chapter_title"],
                         topics_enabled,
-                        debug_state,
+                        job_failures,
                     )
 
             await db.save(client, force=True)
@@ -944,7 +1066,20 @@ async def queue_worker(client: Client):
             else:
                 await safe_edit(
                     status_msg,
-                    f"✅ **Complete:** {job['label']}\n📦 New Lessons Processed: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
+                    f"✅ **Complete:** {job['label']}\n📦 Uploaded cleanly: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
+                )
+
+            # Send clean error summary ONLY to Owner DM (never in target channel)
+            if job_failures:
+                preview = "\n".join(job_failures[:15])
+                more = f"\n...aur {len(job_failures) - 15} aur items" if len(job_failures) > 15 else ""
+                await safe_call(
+                    client.send_message,
+                    OWNER_ID,
+                    f"⚠️ **Owner DM Error Report — {job['label']}**\n"
+                    f"(Channel me koi error spam nahi bheja gaya hai)\n\n"
+                    f"{preview}{more}\n\n"
+                    f"Dobara try karne ke liye `/retry` bhejo.",
                 )
 
         except Exception as e:
@@ -1017,7 +1152,7 @@ async def ensure_chapters(platform: str, course_id: str, subject_id: str) -> lis
 
 # ---------- Bot Init & Commands ----------
 app = Client(
-    "studybee_pro_v2",
+    "studybee_pro_v3",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
@@ -1047,7 +1182,7 @@ def platforms_keyboard():
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
     await message.reply_text(
-        "🚀 **StudyBee Pro Uploader v2.4 (RWA + Vidyagram) Ready!**\n\n"
+        "⚡ **StudyBee Pro Uploader v3.0 (Pipeline + 3x Auto-Retry)**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
@@ -1194,7 +1329,7 @@ async def cmd_scan(_, message: Message):
     buf = io.BytesIO("\n".join(lines).encode("utf-8"))
     buf.name = "scan_report.txt"
     await msg.delete()
-    await message.reply_document(buf, caption="Ye report file mujhe bhej dena.")
+    await message.reply_document(buf, caption="Scan report")
 
 
 @app.on_message(filters.command("setchat") & owner_only())
@@ -1646,7 +1781,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v2.4 (RWA + Vidyagram) Started!")
+    print("StudyBee Pro Bot v3.0 Pipeline Started!")
     await idle()
     worker.cancel()
     watcher.cancel()
