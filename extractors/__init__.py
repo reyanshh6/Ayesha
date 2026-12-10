@@ -1,5 +1,5 @@
-from extractors.edulearnx import EduLearnXClient
 from extractors.rwa import RWAClient
+from extractors.vidyagram import VidyagramClient
 
 PLATFORMS = {
     "rwa": {
@@ -7,15 +7,15 @@ PLATFORMS = {
         "active": True,
         "client": RWAClient(),
     },
-    "pw": {
-        "name": "PhysicsWallah (EduLearnX)",
+    "vidyagram": {
+        "name": "Vidyagram (Aditya Ranjan / Abhinay / SSC)",
         "active": True,
-        "client": EduLearnXClient(),
+        "client": VidyagramClient(),
     },
+    "pw": {"name": "PhysicsWallah (Coming Soon)", "active": False, "client": None},
     "sf": {"name": "StudyFarm (Coming Soon)", "active": False, "client": None},
     "nt": {"name": "NT (Coming Soon)", "active": False, "client": None},
     "cw": {"name": "CareerWill (Coming Soon)", "active": False, "client": None},
-    "vidyagram": {"name": "Vidyagram (Coming Soon)", "active": False, "client": None},
 }
 
 
