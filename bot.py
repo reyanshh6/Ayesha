@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import shutil
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urljoin
 
 import httpx
 from pyrogram import Client, filters, idle
@@ -33,25 +35,36 @@ os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
 
 db = TelegramDB(DB_CHANNEL_ID, OWNER_ID)
 
-# Queue & control state
 job_queue: asyncio.Queue = asyncio.Queue()
 queued_jobs_view: list[dict] = []
 current_job_info: dict | None = None
 stop_current_event = asyncio.Event()
 
-# UI browsing cache
 batches_cache: dict[str, list[dict]] = {}
 batches_by_id: dict[str, dict[str, dict]] = {}
 subjects_cache: dict[str, list[dict]] = {}
 chapters_cache: dict[str, list[dict]] = {}
 
+media_http: httpx.AsyncClient | None = None
 
-# ---------- Render Keep-Alive Web Server ----------
+
+def get_media_http() -> httpx.AsyncClient:
+    global media_http
+    if media_http is None or media_http.is_closed:
+        media_http = httpx.AsyncClient(
+            timeout=180.0,
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return media_http
+
+
+# ---------- Render Keep-Alive Server ----------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v2 Running!")
+        self.wfile.write(b"StudyBee Bot v2.2 (RWA + PW) Running!")
 
     def log_message(self, format, *args):
         return
@@ -142,24 +155,22 @@ async def run_cmd(cmd: list[str]) -> tuple[int, str]:
     return proc.returncode, stderr.decode("utf-8", errors="ignore")
 
 
-async def stream_download(
-    url: str, dest_path: str, progress_cb=None
-) -> bool:
+async def stream_download(url: str, dest_path: str, progress_cb=None) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            async with client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    return False
-                total = int(resp.headers.get("content-length") or 0)
-                downloaded = 0
-                with open(dest_path, "wb") as f:
-                    async for chunk in resp.aiter_bytes(chunk_size=262144):
-                        if stop_current_event.is_set():
-                            return False
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb and total > 0:
-                            await progress_cb(downloaded, total)
+        client = get_media_http()
+        async with client.stream("GET", url) as resp:
+            if resp.status_code != 200:
+                return False
+            total = int(resp.headers.get("content-length") or 0)
+            downloaded = 0
+            with open(dest_path, "wb") as f:
+                async for chunk in resp.aiter_bytes(chunk_size=524288):
+                    if stop_current_event.is_set():
+                        return False
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total > 0:
+                        await progress_cb(downloaded, total)
         return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
     except Exception:
         return False
@@ -167,8 +178,10 @@ async def stream_download(
 
 async def download_video(
     video_info: dict, out_path: str, dl_progress_cb=None
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
+    """Returns (ok, fallback_url, reason)"""
     provider = (video_info.get("provider") or "").lower()
+    watch_url = video_info.get("watch_url") or ""
 
     if provider == "youtube" and video_info.get("youtubeId"):
         yt_url = f"https://www.youtube.com/watch?v={video_info['youtubeId']}"
@@ -176,6 +189,8 @@ async def download_video(
             "yt-dlp",
             "-q",
             "--no-warnings",
+            "-N",
+            "8",
             "-f",
             "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
             "--merge-output-format",
@@ -186,14 +201,53 @@ async def download_video(
         ]
         code, _ = await run_cmd(cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, ""
-        return False, yt_url
+            return True, "", ""
+        return False, watch_url or yt_url, "yt_failed"
 
-    url = video_info.get("url")
+    url = video_info.get("url") or ""
     if not url:
-        return False, ""
+        return False, watch_url, "no_url"
 
-    if ".m3u8" in url.lower():
+    lower_url = url.lower()
+
+    # Fast 403 check for PW CloudFront .mpd / protected manifests (saves 15+ sec per video)
+    if ".mpd" in lower_url or "cloudfront.net" in lower_url:
+        try:
+            r = await get_media_http().get(
+                url, headers={"Range": "bytes=0-100"}, timeout=10.0
+            )
+            if r.status_code in (401, 403):
+                return False, watch_url or url, "403_protected"
+        except Exception:
+            pass
+
+    if ".m3u8" in lower_url or ".mpd" in lower_url:
+        yt_cmd = [
+            "yt-dlp",
+            "-q",
+            "--no-warnings",
+            "-N",
+            "8",
+            "--retries",
+            "4",
+            "--fragment-retries",
+            "4",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            out_path,
+            url,
+        ]
+        code, stderr = await run_cmd(yt_cmd)
+        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            return True, "", ""
+
+        if stop_current_event.is_set():
+            return False, watch_url or url, "stopped"
+
+        if "403" in stderr:
+            return False, watch_url or url, "403_protected"
+
         cmd = [
             "ffmpeg",
             "-y",
@@ -213,28 +267,11 @@ async def download_video(
         ]
         code, _ = await run_cmd(cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, ""
-
-        if stop_current_event.is_set():
-            return False, url
-
-        yt_cmd = [
-            "yt-dlp",
-            "-q",
-            "--no-warnings",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_path,
-            url,
-        ]
-        code, _ = await run_cmd(yt_cmd)
-        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            return True, ""
-        return False, url
+            return True, "", ""
+        return False, watch_url or url, "stream_failed"
 
     ok = await stream_download(url, out_path, progress_cb=dl_progress_cb)
-    return (True, "") if ok else (False, url)
+    return (True, "", "") if ok else (False, watch_url or url, "dl_failed")
 
 
 async def prepare_thumb(thumb_url: str | None, work_dir: str) -> str | None:
@@ -298,7 +335,7 @@ def make_progress_updater(status_msg: Message | None, header: str, action_label:
         if not status_msg or total <= 0:
             return
         now = time.time()
-        if now - state["last_edit"] < 4.5 and current < total:
+        if now - state["last_edit"] < 6.0 and current < total:
             return
         state["last_edit"] = now
         elapsed = max(now - state["start"], 0.1)
@@ -317,7 +354,7 @@ def make_progress_updater(status_msg: Message | None, header: str, action_label:
     return callback
 
 
-# ---------- Topics & Pinned Index Helpers ----------
+# ---------- Topics & Pinned Index ----------
 async def get_or_create_topic(
     client: Client,
     dest_chat: int,
@@ -344,7 +381,7 @@ async def get_or_create_topic(
         await db.save(client)
         return thread_id
     except Exception as e:
-        print(f"[Topics] Could not create topic in {dest_chat}: {e}")
+        print(f"[Topics] Failed in {dest_chat}: {e}")
         return None
 
 
@@ -373,7 +410,6 @@ async def update_pinned_index(
     ikey = f"{dest_chat}:{platform}:{course_id}"
     idx_data = db.data["indexes"].setdefault(ikey, {"msg_id": None, "entries": []})
 
-    # Avoid duplicate entry for same subject+chapter
     for entry in idx_data["entries"]:
         if entry["subject"] == subject_title and entry["chapter"] == chapter_title:
             return
@@ -424,7 +460,7 @@ async def update_pinned_index(
             disable_notification=True,
         )
     except Exception as e:
-        print(f"[Index] Failed to pin index: {e}")
+        print(f"[Index] Failed: {e}")
 
 
 # ---------- Core Lesson Uploader ----------
@@ -444,6 +480,8 @@ async def upload_single_lesson(
     idx: int,
     total: int,
     thread_id: int | None,
+    ensure_header_cb=None,
+    debug_state: dict | None = None,
 ) -> bool:
     lesson_id = str(lesson.get("id", ""))
     lesson_title = lesson.get("title") or f"Lesson {idx}"
@@ -457,8 +495,41 @@ async def upload_single_lesson(
     )
     await safe_edit(status_msg, f"{header}\n\n🔍 Links fetch ho rahe hain...")
 
-    play_data = await api.get_lesson_play(course_id, lesson_id)
-    if not play_data:
+    try:
+        raw_play = await api.get_lesson_play(
+            course_id, lesson_id, subject_id=subject_id, chapter_id=chapter_id
+        )
+    except TypeError:
+        raw_play = await api.get_lesson_play(course_id, lesson_id)
+
+    play_data = raw_play
+    if (
+        isinstance(raw_play, dict)
+        and isinstance(raw_play.get("data"), dict)
+        and not raw_play.get("video")
+    ):
+        play_data = raw_play["data"]
+
+    video_info = (play_data.get("video") or {}) if isinstance(play_data, dict) else {}
+    pdfs = (play_data.get("pdfs") or []) if isinstance(play_data, dict) else []
+
+    has_video = bool(
+        video_info.get("url") or video_info.get("youtubeId") or video_info.get("watch_url")
+    )
+    has_pdf = any(p.get("url") for p in pdfs if isinstance(p, dict))
+
+    if not isinstance(play_data, dict) or raw_play.get("_error") or (not has_video and not has_pdf):
+        if debug_state is not None and not debug_state.get("reported"):
+            debug_state["reported"] = True
+            snippet = json.dumps(raw_play, ensure_ascii=False)[:500]
+            await safe_call(
+                client.send_message,
+                OWNER_ID,
+                f"⚠️ **Play API Debug Alert ({platform.upper()})**\n"
+                f"Course: `{course_id}` | Lesson: `{lesson_id}`\n"
+                f"Title: `{lesson_title[:80]}`\n\n"
+                f"**Website Response:**\n`{snippet}`",
+            )
         db.add_failed(
             {
                 "platform": platform,
@@ -471,11 +542,19 @@ async def upload_single_lesson(
                 "lesson_id": lesson_id,
                 "lesson_title": lesson_title,
                 "chat_id": dest_chat,
-                "reason": "No play data",
+                "reason": str(raw_play.get("_error") or "No video/pdf in play response"),
             }
         )
         await db.save(client)
         return False
+
+    want_video = mode in ("all", "video") and has_video
+    want_pdf = mode in ("all", "pdf") and has_pdf
+    if not want_video and not want_pdf:
+        return False
+
+    if ensure_header_cb:
+        await ensure_header_cb()
 
     job_dir = os.path.join(DOWNLOAD_ROOT, f"job_{course_id}_{lesson_id}")
     os.makedirs(job_dir, exist_ok=True)
@@ -484,16 +563,15 @@ async def upload_single_lesson(
 
     try:
         # 1. Video
-        video_info = play_data.get("video") or {}
-        if mode in ("all", "video") and (
-            video_info.get("url") or video_info.get("youtubeId")
-        ):
+        if want_video:
             vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
             vid_path = os.path.join(job_dir, vid_name)
 
-            await safe_edit(status_msg, f"{header}\n\n⬇️ Video download ho rahi hai...")
+            await safe_edit(status_msg, f"{header}\n\n⬇️ Video check/download ho rahi hai...")
             dl_cb = make_progress_updater(status_msg, header, "⬇️ **Downloading Video...**")
-            ok, fallback_url = await download_video(video_info, vid_path, dl_progress_cb=dl_cb)
+            ok, fallback_url, reason = await download_video(
+                video_info, vid_path, dl_progress_cb=dl_cb
+            )
 
             if stop_current_event.is_set():
                 return False
@@ -505,6 +583,7 @@ async def upload_single_lesson(
                 f"📚 Batch: {batch_title}"
             )
             caption = apply_footer(raw_caption)
+            thumb_url = play_data.get("thumbnailUrl") or lesson.get("thumbnailUrl")
 
             if ok:
                 size_mb = os.path.getsize(vid_path) / (1024 * 1024)
@@ -516,11 +595,14 @@ async def upload_single_lesson(
                         **thread_kw,
                     )
                 else:
-                    thumb_url = play_data.get("thumbnailUrl") or lesson.get("thumbnailUrl")
                     thumb_path = await prepare_thumb(thumb_url, job_dir)
                     dur, w, h = await get_video_meta(vid_path)
-                    if dur == 0 and lesson.get("durationSeconds"):
-                        dur = int(lesson["durationSeconds"])
+                    if dur == 0:
+                        dur = int(
+                            play_data.get("durationSeconds")
+                            or lesson.get("durationSeconds")
+                            or 0
+                        )
 
                     up_cb = make_progress_updater(status_msg, header, "⬆️ **Uploading Video...**")
                     await safe_call(
@@ -537,21 +619,45 @@ async def upload_single_lesson(
                         progress=up_cb,
                         **thread_kw,
                     )
+            elif reason == "403_protected" and video_info.get("watch_url"):
+                # PW Signed-Stream Protection -> Send clean Thumbnail + Watch Button
+                watch_kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("▶️ Watch Lecture", url=video_info["watch_url"])]]
+                )
+                thumb_path = await prepare_thumb(thumb_url, job_dir)
+                if thumb_path:
+                    await safe_call(
+                        client.send_photo,
+                        chat_id=dest_chat,
+                        photo=thumb_path,
+                        caption=caption,
+                        reply_markup=watch_kb,
+                        **thread_kw,
+                    )
+                else:
+                    await safe_call(
+                        client.send_message,
+                        chat_id=dest_chat,
+                        text=caption,
+                        reply_markup=watch_kb,
+                        disable_web_page_preview=True,
+                        **thread_kw,
+                    )
             else:
                 lesson_failed = True
                 await safe_call(
                     client.send_message,
                     dest_chat,
-                    f"▶️ **Video download fail hua (`/retry` se try kar sakte ho):**\n{caption}\n🔗 {fallback_url}",
+                    f"▶️ **Video download fail (`/retry` available):**\n{caption}\n🔗 {fallback_url}",
+                    disable_web_page_preview=True,
                     **thread_kw,
                 )
 
             if os.path.exists(vid_path):
                 os.remove(vid_path)
 
-        # 2. PDFs
-        pdfs = play_data.get("pdfs") or []
-        if mode in ("all", "pdf"):
+        # 2. PDFs (Class Notes + DPP PDFs)
+        if want_pdf:
             for p_idx, pdf in enumerate(pdfs, start=1):
                 if stop_current_event.is_set():
                     return False
@@ -570,14 +676,12 @@ async def upload_single_lesson(
                         f"📄 **PDF {idx:02d}:** {pdf_title}\n"
                         f"📂 {chapter_title} | 📖 {subject_title}"
                     )
-                    up_cb = make_progress_updater(status_msg, header, "⬆️ **Uploading PDF...**")
                     await safe_call(
                         client.send_document,
                         chat_id=dest_chat,
                         document=pdf_path,
                         caption=pdf_caption,
                         file_name=pdf_filename,
-                        progress=up_cb,
                         **thread_kw,
                     )
                     if os.path.exists(pdf_path):
@@ -633,6 +737,7 @@ async def process_chapter(
     chapter_id: str,
     chapter_title: str,
     topics_enabled: bool,
+    debug_state: dict,
 ) -> int:
     lessons = await api.get_lessons(course_id, subject_id, chapter_id)
     if not lessons:
@@ -650,21 +755,25 @@ async def process_chapter(
         client, dest_chat, platform, course_id, subject_id, subject_title, topics_enabled
     )
     thread_kw = {"message_thread_id": thread_id} if thread_id else {}
+    header_sent = {"done": False}
 
-    # Send chapter header only if we haven't indexed it yet (or first pending batch)
-    header_msg = await safe_call(
-        client.send_message,
-        dest_chat,
-        f"📚 **Batch:** {batch_title}\n"
-        f"📖 **Subject:** {subject_title}\n"
-        f"📂 **Chapter:** {chapter_title}\n"
-        f"🆕 **Uploading:** {len(pending)} / {len(lessons)} lessons",
-        **thread_kw,
-    )
-    jump_link = build_jump_link(dest_chat, header_msg.id, thread_id)
-    await update_pinned_index(
-        client, dest_chat, platform, course_id, batch_title, subject_title, chapter_title, jump_link
-    )
+    async def ensure_chapter_header():
+        if header_sent["done"]:
+            return
+        header_sent["done"] = True
+        header_msg = await safe_call(
+            client.send_message,
+            dest_chat,
+            f"📚 **Batch:** {batch_title}\n"
+            f"📖 **Subject:** {subject_title}\n"
+            f"📂 **Chapter:** {chapter_title}\n"
+            f"🆕 **Lessons:** {len(pending)} / {len(lessons)}",
+            **thread_kw,
+        )
+        jump_link = build_jump_link(dest_chat, header_msg.id, thread_id)
+        await update_pinned_index(
+            client, dest_chat, platform, course_id, batch_title, subject_title, chapter_title, jump_link
+        )
 
     uploaded = 0
     total = len(lessons)
@@ -687,11 +796,15 @@ async def process_chapter(
             idx,
             total,
             thread_id,
+            ensure_header_cb=ensure_chapter_header,
+            debug_state=debug_state,
         )
         if ok:
             uploaded += 1
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.3)
 
+    if uploaded > 0:
+        await db.save(client, force=True)
     return uploaded
 
 
@@ -705,6 +818,7 @@ async def process_subject(
     batch_title: str,
     subject: dict,
     topics_enabled: bool,
+    debug_state: dict,
 ) -> int:
     subject_id = str(subject["id"])
     subject_title = subject.get("title") or f"Subject {subject_id}"
@@ -717,7 +831,7 @@ async def process_subject(
             if stop_current_event.is_set():
                 break
             count += await process_subject(
-                client, api, status_msg, dest_chat, platform, subject_id, subject_title, sub, topics_enabled
+                client, api, status_msg, dest_chat, platform, subject_id, subject_title, sub, topics_enabled, debug_state
             )
         return count
 
@@ -738,11 +852,12 @@ async def process_subject(
             str(ch["id"]),
             ch.get("title") or f"Chapter {ch['id']}",
             topics_enabled,
+            debug_state,
         )
     return count
 
 
-# ---------- Background Queue Worker & Daily Auto-Watch ----------
+# ---------- Queue Worker & Auto-Watch ----------
 async def enqueue_job(job: dict) -> int:
     queued_jobs_view.append(job)
     await job_queue.put(job)
@@ -761,6 +876,7 @@ async def queue_worker(client: Client):
         status_msg: Message | None = None
         notify_chat = job.get("notify_chat", OWNER_ID)
         is_auto = job.get("is_auto", False)
+        debug_state = {"reported": False}
 
         try:
             if not is_auto:
@@ -808,6 +924,7 @@ async def queue_worker(client: Client):
                         i,
                         total,
                         thread_id,
+                        debug_state=debug_state,
                     )
                     if ok:
                         uploaded += 1
@@ -825,11 +942,11 @@ async def queue_worker(client: Client):
                         if stop_current_event.is_set():
                             break
                         uploaded += await process_subject(
-                            client, api, status_msg, dest_chat, platform, course_id, batch_title, subj, topics_enabled
+                            client, api, status_msg, dest_chat, platform, course_id, batch_title, subj, topics_enabled, debug_state
                         )
                 elif jtype == "subject":
                     uploaded += await process_subject(
-                        client, api, status_msg, dest_chat, platform, course_id, batch_title, job["subject"], topics_enabled
+                        client, api, status_msg, dest_chat, platform, course_id, batch_title, job["subject"], topics_enabled, debug_state
                     )
                 elif jtype == "chapter":
                     uploaded += await process_chapter(
@@ -845,10 +962,13 @@ async def queue_worker(client: Client):
                         job["chapter_id"],
                         job["chapter_title"],
                         topics_enabled,
+                        debug_state,
                     )
 
+            await db.save(client, force=True)
+
             if stop_current_event.is_set():
-                await safe_edit(status_msg, f"🛑 **Stopped:** {job['label']}\n✅ Uploaded before stop: `{uploaded}`")
+                await safe_edit(status_msg, f"🛑 **Stopped:** {job['label']}\n✅ Uploaded: `{uploaded}`")
             elif is_auto:
                 if uploaded > 0:
                     await safe_call(
@@ -859,7 +979,7 @@ async def queue_worker(client: Client):
             else:
                 await safe_edit(
                     status_msg,
-                    f"✅ **Complete:** {job['label']}\n📦 New Lessons Uploaded: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
+                    f"✅ **Complete:** {job['label']}\n📦 New Lessons Processed: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
                 )
 
         except Exception as e:
@@ -875,7 +995,7 @@ async def queue_worker(client: Client):
 
 async def trigger_auto_watch_scan(is_manual: bool = False) -> int:
     count = 0
-    for bkey, info in list(db.data["watched"].items()):
+    for _, info in list(db.data["watched"].items()):
         platform = info["platform"]
         course_id = info["course_id"]
         dest_chat = db.get_batch_chat(platform, course_id)
@@ -896,7 +1016,7 @@ async def trigger_auto_watch_scan(is_manual: bool = False) -> int:
 
 
 async def auto_watch_loop():
-    await asyncio.sleep(60)  # Wait 1 min after boot
+    await asyncio.sleep(60)
     while True:
         hours = max(1, int(db.data["settings"].get("watch_hours", 4)))
         if db.data["watched"]:
@@ -904,7 +1024,7 @@ async def auto_watch_loop():
         await asyncio.sleep(hours * 3600)
 
 
-# ---------- Browse Cache Helpers ----------
+# ---------- Browse Cache ----------
 async def ensure_batches(platform: str, force: bool = False) -> list[dict]:
     if force or platform not in batches_cache:
         api = get_client(platform)
@@ -930,13 +1050,14 @@ async def ensure_chapters(platform: str, course_id: str, subject_id: str) -> lis
     return chapters_cache[key]
 
 
-# ---------- Telegram Bot Handlers ----------
+# ---------- Bot Init & Commands ----------
 app = Client(
     "studybee_pro_v2",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     in_memory=True,
+    workers=8,
 )
 
 
@@ -961,43 +1082,143 @@ def platforms_keyboard():
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
     await message.reply_text(
-        "🚀 **StudyBee Pro Uploader v2 Ready!**\n\n"
+        "🚀 **StudyBee Pro Uploader v2.2 (RWA + PW) Ready!**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
         f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`\n\n"
-        "**Main Commands:**\n"
-        "• `/search <naam>` — RWA batch dhoondho\n"
-        "• `/setchat <chat_id>` — Default upload chat set karo\n"
-        "• `/mode all|video|pdf` — Media filter set karo\n"
-        "• `/setfooter <text|off>` — Custom caption footer\n"
+        "**Commands:**\n"
+        "• `/search <naam>` — RWA + PW dono me batch dhoondho\n"
+        "• `/search pw lakshya` ya `/search rwa ssc` — Specific search\n"
+        "• `/testpw` — PW Cloudflare & proxy check\n"
+        "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
+        "• `/mode all|video|pdf` — Media filter\n"
+        "• `/setfooter <text|off>` — Caption footer\n"
         "• `/topics on|off` — Supergroup Topics mode\n"
-        "• `/watched` / `/checknow` — Daily Auto-Watch list & scan\n"
-        "• `/watchinterval <hours>` — Auto-Watch time (e.g. `3`)\n"
-        "• `/queue` / `/clearqueue` — Upload queue dekho/saaf karo\n"
-        "• `/retry` — Failed videos/PDFs dubara upload karo\n"
+        "• `/watched` / `/checknow` / `/watchinterval <h>`\n"
+        "• `/queue` / `/clearqueue` / `/retry`\n"
         "• `/stop` / `/stopall` — Upload roko\n\n"
         "Neeche se Platform chuno:",
         reply_markup=platforms_keyboard(),
     )
 
 
+@app.on_message(filters.command("testpw") & owner_only())
+async def cmd_testpw(_, message: Message):
+    msg = await message.reply_text("🧪 Testing PW (`stream.aryavidya.cc`) from Render...")
+    pw_api = get_client("pw")
+    res = await pw_api.test_connection()
+    await msg.edit_text(res)
+
+
+@app.on_message(filters.command("search") & owner_only())
+async def cmd_search(_, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text(
+            "Use:\n• `/search lakshya` (RWA + PW dono)\n• `/search pw arjuna`\n• `/search rwa ssc`"
+        )
+        return
+
+    raw_q = parts[1].strip()
+    tokens = raw_q.split(maxsplit=1)
+    if len(tokens) == 2 and tokens[0].lower() in ("rwa", "pw"):
+        target_platforms = [tokens[0].lower()]
+        q = tokens[1].strip().lower()
+    else:
+        target_platforms = ["rwa", "pw"]
+        q = raw_q.lower()
+
+    status = await message.reply_text(f"🔍 Searching `{q}` ...")
+    rows = []
+    total_found = 0
+
+    for pf in target_platforms:
+        items = await ensure_batches(pf)
+        matches = [b for b in items if q in (b.get("title") or "").lower()]
+        total_found += len(matches)
+        limit = 15 if len(target_platforms) == 1 else (6 if pf == "rwa" else 10)
+        tag = pf.upper()
+        for b in matches[:limit]:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"[{tag}] {(b.get('title') or f'Batch {b[\"id\"]}')[:48]}",
+                        callback_data=f"b:{pf}:{b['id']}:0",
+                    )
+                ]
+            )
+
+    if not rows:
+        await status.edit_text(f"❌ `{q}` ke liye koi batch nahi mila.")
+        return
+
+    await status.edit_text(
+        f"🔍 **`{q}` ke {total_found} results (top {len(rows)}):**",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+@app.on_message(filters.command("scan") & owner_only())
+async def cmd_scan(_, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text("Use: `/scan https://example.com/`")
+        return
+    url = parts[1].strip()
+    msg = await message.reply_text(f"🔍 Scanning `{url}` ...")
+    lines = [f"URL: {url}"]
+    try:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        }
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25.0) as c:
+            r = await c.get(url)
+            lines.append(f"Status: {r.status_code}")
+            lines.append(f"Final URL: {r.url}")
+            html = r.text
+            scripts = [urljoin(str(r.url), s) for s in re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html)]
+            pat = re.compile(r'https?://[^\s"\'<>`]+|/[a-zA-Z0-9_\-/]*?(?:api|batch|course|pw|study|stream|video)[^\s"\'<>`]*')
+            found = set(pat.findall(html))
+            for sc in scripts[:8]:
+                try:
+                    sr = await c.get(sc)
+                    if sr.status_code == 200:
+                        found.update(pat.findall(sr.text))
+                except Exception:
+                    pass
+            lines.append("\n--- DETECTED ENDPOINTS ---")
+            lines.extend(sorted(found)[:120])
+            lines.append("\n--- HTML PREVIEW ---")
+            lines.append(html[:1500])
+    except Exception as e:
+        lines.append(f"Error: {e}")
+
+    buf = io.BytesIO("\n".join(lines).encode("utf-8"))
+    buf.name = "scan_report.txt"
+    await msg.delete()
+    await message.reply_document(buf, caption="Ye report file mujhe bhej dena.")
+
+
 @app.on_message(filters.command("setchat") & owner_only())
 async def cmd_setchat(client: Client, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip().lstrip("-").isdigit():
-        await message.reply_text("Format: `/setchat -1001234567890` (ya `/setchat` apni ID)")
+        await message.reply_text("Format: `/setchat -1001234567890`")
         return
     db.data["settings"]["default_chat"] = int(parts[1].strip())
-    await db.save(client)
+    await db.save(client, force=True)
     await message.reply_text(f"✅ Default upload chat set: `{db.data['settings']['default_chat']}`")
 
 
 @app.on_message(filters.command("resetchat") & owner_only())
 async def cmd_resetchat(client: Client, message: Message):
     db.data["settings"]["default_chat"] = OWNER_ID
-    await db.save(client)
-    await message.reply_text(f"✅ Default chat wapas tumhara DM (`{OWNER_ID}`) set ho gaya.")
+    await db.save(client, force=True)
+    await message.reply_text(f"✅ Default chat wapas DM (`{OWNER_ID}`) set ho gaya.")
 
 
 @app.on_message(filters.command("mode") & owner_only())
@@ -1007,7 +1228,7 @@ async def cmd_mode(client: Client, message: Message):
         await message.reply_text("Use: `/mode all`, `/mode video`, ya `/mode pdf`")
         return
     db.data["settings"]["mode"] = parts[1].strip().lower()
-    await db.save(client)
+    await db.save(client, force=True)
     await message.reply_text(f"✅ Upload mode set: `{db.data['settings']['mode'].upper()}`")
 
 
@@ -1019,10 +1240,10 @@ async def cmd_footer(client: Client, message: Message):
         return
     val = parts[1].strip()
     db.data["settings"]["footer"] = "" if val.lower() == "off" else val
-    await db.save(client)
+    await db.save(client, force=True)
     await message.reply_text(
         "✅ Footer hata diya gaya." if not db.data["settings"]["footer"]
-        else f"✅ Caption footer set:\n{db.data['settings']['footer']}"
+        else f"✅ Footer set:\n{db.data['settings']['footer']}"
     )
 
 
@@ -1030,50 +1251,48 @@ async def cmd_footer(client: Client, message: Message):
 async def cmd_topics(client: Client, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or parts[1].strip().lower() not in ("on", "off"):
-        await message.reply_text("Use: `/topics on` ya `/topics off` (Supergroup me Topics ON hona chahiye)")
+        await message.reply_text("Use: `/topics on` ya `/topics off`")
         return
     db.data["settings"]["global_topics"] = parts[1].strip().lower() == "on"
-    await db.save(client)
-    await message.reply_text(f"✅ Global Topics mode: `{'ON' if db.data['settings']['global_topics'] else 'OFF'}`")
+    await db.save(client, force=True)
+    await message.reply_text(f"✅ Global Topics: `{'ON' if db.data['settings']['global_topics'] else 'OFF'}`")
 
 
 @app.on_message(filters.command("watchinterval") & owner_only())
 async def cmd_watchinterval(client: Client, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip().isdigit() or int(parts[1].strip()) < 1:
-        await message.reply_text("Use: `/watchinterval 4` (minimum 1 hour)")
+        await message.reply_text("Use: `/watchinterval 4`")
         return
     db.data["settings"]["watch_hours"] = int(parts[1].strip())
-    await db.save(client)
-    await message.reply_text(f"✅ Auto-Watch ab har `{db.data['settings']['watch_hours']}` ghante me check karega.")
+    await db.save(client, force=True)
+    await message.reply_text(f"✅ Auto-Watch interval: `{db.data['settings']['watch_hours']}h`")
 
 
 @app.on_message(filters.command("watched") & owner_only())
 async def cmd_watched(_, message: Message):
     if not db.data["watched"]:
-        await message.reply_text("Abhi koi batch Auto-Watch par nahi hai. Kisi bhi batch ko open karke **Auto-Watch ON** dabao.")
+        await message.reply_text("Abhi koi batch Auto-Watch par nahi hai.")
         return
     lines = ["👀 **Auto-Watched Batches:**\n"]
     for bkey, info in db.data["watched"].items():
         cid = db.get_batch_chat(info["platform"], info["course_id"])
         lines.append(f"• **{info['title'][:50]}** (`{bkey}`) → `{cid}`")
-    lines.append("\nAbhi turant check karne ke liye `/checknow` bhejo.")
     await message.reply_text("\n".join(lines))
 
 
 @app.on_message(filters.command("checknow") & owner_only())
 async def cmd_checknow(_, message: Message):
     n = await trigger_auto_watch_scan(is_manual=True)
-    if n == 0:
-        await message.reply_text("Koi watched batch nahi hai.")
-    else:
-        await message.reply_text(f"🔍 `{n}` watched batches queue me daal diye gaye hain (sirf naye lessons upload honge).")
+    await message.reply_text(
+        "Koi watched batch nahi hai." if n == 0 else f"🔍 `{n}` watched batches queue me add ho gaye."
+    )
 
 
 @app.on_message(filters.command("retry") & owner_only())
 async def cmd_retry(_, message: Message):
     if not db.data["failed"]:
-        await message.reply_text("🎉 Koi failed video/PDF pending nahi hai!")
+        await message.reply_text("🎉 Koi failed item pending nahi hai!")
         return
     pos = await enqueue_job(
         {
@@ -1083,16 +1302,14 @@ async def cmd_retry(_, message: Message):
             "notify_chat": message.chat.id,
         }
     )
-    await message.reply_text(f"🔁 `{len(db.data['failed'])}` failed items queue me add ho gaye (Position #{pos}).")
+    await message.reply_text(f"🔁 `{len(db.data['failed'])}` failed items queued (Position #{pos}).")
 
 
 @app.on_message(filters.command("queue") & owner_only())
 async def cmd_queue(_, message: Message):
-    lines = []
-    if current_job_info:
-        lines.append(f"▶️ **Running:** {current_job_info['label']}")
-    else:
-        lines.append("💤 **Running:** Koi job nahi chal raha")
+    lines = [
+        f"▶️ **Running:** {current_job_info['label']}" if current_job_info else "💤 **Running:** Koi job nahi"
+    ]
     if queued_jobs_view:
         lines.append(f"\n📋 **Pending Queue ({len(queued_jobs_view)}):**")
         for i, j in enumerate(queued_jobs_view, start=1):
@@ -1113,7 +1330,7 @@ async def cmd_clearqueue(_, message: Message):
         except Exception:
             break
     queued_jobs_view.clear()
-    await message.reply_text(f"🧹 `{cleared}` pending jobs queue se hata diye gaye.")
+    await message.reply_text(f"🧹 `{cleared}` pending jobs clear ho gaye.")
 
 
 @app.on_message(filters.command("stop") & owner_only())
@@ -1136,37 +1353,10 @@ async def cmd_stopall(_, message: Message):
     queued_jobs_view.clear()
     if current_job_info:
         stop_current_event.set()
-    await message.reply_text("🛑 Current job + saari pending queue rok di gayi.")
+    await message.reply_text("🛑 Current job + puri queue rok di gayi.")
 
 
-@app.on_message(filters.command("search") & owner_only())
-async def cmd_search(_, message: Message):
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.reply_text("Use: `/search 10th` ya `/search ssc`")
-        return
-    q = parts[1].strip().lower()
-    items = await ensure_batches("rwa")
-    matches = [b for b in items if q in (b.get("title") or "").lower()]
-    if not matches:
-        await message.reply_text(f"❌ `{q}` ke liye koi RWA batch nahi mila.")
-        return
-    rows = [
-        [
-            InlineKeyboardButton(
-                (b.get("title") or f"Batch {b['id']}")[:55],
-                callback_data=f"b:rwa:{b['id']}:0",
-            )
-        ]
-        for b in matches[:15]
-    ]
-    await message.reply_text(
-        f"🔍 **`{q}` ke {len(matches)} results (top 15):**",
-        reply_markup=InlineKeyboardMarkup(rows),
-    )
-
-
-# ---------- Inline Keyboards & Callbacks ----------
+# ---------- Callbacks ----------
 def build_batches_kb(platform: str, items: list[dict], page: int, per_page: int = 8):
     start, end = page * per_page, (page + 1) * per_page
     rows = [
@@ -1274,9 +1464,10 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
             return
         await cb.answer("Batches load ho rahe hain...")
         items = await ensure_batches(platform, force=True)
+        tip = "\n\n💡 PW me 19,000+ batches hain—seedha `/search pw <naam>` use karna sabse fast rahega." if platform == "pw" else ""
         await safe_edit(
             cb.message,
-            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**",
+            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**{tip}",
             reply_markup=build_batches_kb(platform, items, 0),
         )
         return
@@ -1303,20 +1494,20 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         bkey = f"{platform}:{course_id}"
         if bkey in db.data["watched"]:
             del db.data["watched"][bkey]
-            await cb.answer("Auto-Watch OFF kar diya gaya.")
+            await cb.answer("Auto-Watch OFF.")
         else:
             title = (batches_by_id.get(platform, {}).get(course_id) or {}).get("title", f"Batch {course_id}")
             db.data["watched"][bkey] = {"platform": platform, "course_id": course_id, "title": title}
-            await cb.answer("Auto-Watch ON! Roj naye lessons khud upload honge.", show_alert=True)
-        await db.save(client)
+            await cb.answer("Auto-Watch ON!", show_alert=True)
+        await db.save(client, force=True)
         await render_batch_view(cb, platform, course_id, page)
         return
 
     if act == "bt":
         platform, course_id, page = parts[1], parts[2], int(parts[3])
         new_state = db.toggle_batch_topics(platform, course_id)
-        await db.save(client)
-        await cb.answer(f"Topics mode {'ON' if new_state else 'OFF'} ho gaya.")
+        await db.save(client, force=True)
+        await cb.answer(f"Topics {'ON' if new_state else 'OFF'}.")
         await render_batch_view(cb, platform, course_id, page)
         return
 
@@ -1324,8 +1515,8 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         platform, course_id, page = parts[1], parts[2], int(parts[3])
         default_chat = db.data["settings"]["default_chat"]
         db.set_batch_chat(platform, course_id, default_chat)
-        await db.save(client)
-        await cb.answer(f"Is batch ka channel {default_chat} bind ho gaya!", show_alert=True)
+        await db.save(client, force=True)
+        await cb.answer(f"Bound to {default_chat}!", show_alert=True)
         await render_batch_view(cb, platform, course_id, page)
         return
 
@@ -1382,7 +1573,6 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         )
         return
 
-    # Queue Triggers
     if act in ("qb", "qs", "qc"):
         platform, course_id = parts[1], parts[2]
         await ensure_batches(platform)
@@ -1397,11 +1587,11 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "course_id": course_id,
                     "batch_title": batch_title,
                     "chat_id": dest_chat,
-                    "label": f"Batch: {batch_title[:45]}",
+                    "label": f"[{platform.upper()}] Batch: {batch_title[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
-            await cb.answer(f"Queue me add ho gaya! (Position #{pos})", show_alert=True)
+            await cb.answer(f"Queue me add ho gaya! (#{pos})", show_alert=True)
             return
 
         if act == "qs":
@@ -1419,11 +1609,11 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "batch_title": batch_title,
                     "subject": subj,
                     "chat_id": dest_chat,
-                    "label": f"Subject: {(subj.get('title') or subject_id)[:45]}",
+                    "label": f"[{platform.upper()}] Subject: {(subj.get('title') or subject_id)[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
-            await cb.answer(f"Subject queue me add ho gaya! (Position #{pos})", show_alert=True)
+            await cb.answer(f"Subject queued! (#{pos})", show_alert=True)
             return
 
         if act == "qc":
@@ -1449,11 +1639,11 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
                     "chapter_id": chapter_id,
                     "chapter_title": ch_title,
                     "chat_id": dest_chat,
-                    "label": f"Chapter: {ch_title[:45]}",
+                    "label": f"[{platform.upper()}] Chapter: {ch_title[:40]}",
                     "notify_chat": cb.message.chat.id,
                 }
             )
-            await cb.answer(f"Chapter queue me add ho gaya! (Position #{pos})", show_alert=True)
+            await cb.answer(f"Chapter queued! (#{pos})", show_alert=True)
             return
 
 
@@ -1462,7 +1652,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v2 Started!")
+    print("StudyBee Pro Bot v2.2 (RWA + PW) Started!")
     await idle()
     worker.cancel()
     watcher.cancel()
