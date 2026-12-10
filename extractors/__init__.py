@@ -1,3 +1,4 @@
+from extractors.pw import PWClient
 from extractors.rwa import RWAClient
 
 PLATFORMS = {
@@ -6,11 +7,15 @@ PLATFORMS = {
         "active": True,
         "client": RWAClient(),
     },
+    "pw": {
+        "name": "PhysicsWallah (AryaVidya)",
+        "active": True,
+        "client": PWClient(),
+    },
     "sf": {"name": "StudyFarm (Coming Soon)", "active": False, "client": None},
     "nt": {"name": "NT (Coming Soon)", "active": False, "client": None},
     "cw": {"name": "CareerWill (Coming Soon)", "active": False, "client": None},
     "vidyagram": {"name": "Vidyagram (Coming Soon)", "active": False, "client": None},
-    "pw": {"name": "PhysicsWallah (Coming Soon)", "active": False, "client": None},
 }
 
 
