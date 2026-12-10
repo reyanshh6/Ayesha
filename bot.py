@@ -210,7 +210,7 @@ async def download_video(
 
     lower_url = url.lower()
 
-    # Fast 403 check for PW CloudFront .mpd / protected manifests (saves 15+ sec per video)
+    # Fast 403 check for PW CloudFront .mpd / protected manifests
     if ".mpd" in lower_url or "cloudfront.net" in lower_url:
         try:
             r = await get_media_http().get(
@@ -620,7 +620,6 @@ async def upload_single_lesson(
                         **thread_kw,
                     )
             elif reason == "403_protected" and video_info.get("watch_url"):
-                # PW Signed-Stream Protection -> Send clean Thumbnail + Watch Button
                 watch_kb = InlineKeyboardMarkup(
                     [[InlineKeyboardButton("▶️ Watch Lecture", url=video_info["watch_url"])]]
                 )
@@ -1097,7 +1096,8 @@ async def cmd_start(_, message: Message):
         "• `/topics on|off` — Supergroup Topics mode\n"
         "• `/watched` / `/checknow` / `/watchinterval <h>`\n"
         "• `/queue` / `/clearqueue` / `/retry`\n"
-        "• `/stop` / `/stopall` — Upload roko\n\n"
+        "• `/stop` / `/stopall` — Upload roko\n"
+        "• `/scan <url>` — Nayi website scan karke report bhejo\n\n"
         "Neeche se Platform chuno:",
         reply_markup=platforms_keyboard(),
     )
@@ -1140,11 +1140,13 @@ async def cmd_search(_, message: Message):
         limit = 15 if len(target_platforms) == 1 else (6 if pf == "rwa" else 10)
         tag = pf.upper()
         for b in matches[:limit]:
+            bid = b.get("id", "")
+            btitle = (b.get("title") or f"Batch {bid}")[:48]
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"[{tag}] {(b.get('title') or f'Batch {b[\"id\"]}')[:48]}",
-                        callback_data=f"b:{pf}:{b['id']}:0",
+                        f"[{tag}] {btitle}",
+                        callback_data=f"b:{pf}:{bid}:0",
                     )
                 ]
             )
