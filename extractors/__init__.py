@@ -1,4 +1,4 @@
-from extractors.pw import PWClient
+from extractors.edulearnx import EduLearnXClient
 from extractors.rwa import RWAClient
 
 PLATFORMS = {
@@ -8,9 +8,9 @@ PLATFORMS = {
         "client": RWAClient(),
     },
     "pw": {
-        "name": "PhysicsWallah (AryaVidya)",
+        "name": "PhysicsWallah (EduLearnX)",
         "active": True,
-        "client": PWClient(),
+        "client": EduLearnXClient(),
     },
     "sf": {"name": "StudyFarm (Coming Soon)", "active": False, "client": None},
     "nt": {"name": "NT (Coming Soon)", "active": False, "client": None},
