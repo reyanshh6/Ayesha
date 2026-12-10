@@ -11,17 +11,17 @@ DEFAULT_DB = {
     "settings": {
         "default_chat": 0,
         "footer": "",
-        "mode": "all",  # all | video | pdf
+        "mode": "all",
         "watch_hours": 4,
         "global_topics": False,
     },
-    "done": {},          # "rwa:720:-100xxx": ["lesson_id1", ...]
-    "batch_chats": {},   # "rwa:720": -100xxx
-    "batch_topics": {},  # "rwa:720": True/False
-    "watched": {},       # "rwa:720": {"platform": "rwa", "course_id": "720", "title": "..."}
-    "topics": {},        # "-100xxx:rwa:720:154": thread_id
-    "indexes": {},       # "-100xxx:rwa:720": {"msg_id": 123, "entries": [...]}
-    "failed": [],        # [{"platform": ..., "course_id": ..., "lesson_id": ..., ...}]
+    "done": {},
+    "batch_chats": {},
+    "batch_topics": {},
+    "watched": {},
+    "topics": {},
+    "indexes": {},
+    "failed": [],
 }
 
 
@@ -32,6 +32,8 @@ class TelegramDB:
         self.pinned_msg_id: int | None = None
         self.lock = asyncio.Lock()
         self.data = self._fresh_copy()
+        self._unsynced = 0
+        self._last_sync = 0.0
 
     def _fresh_copy(self) -> dict:
         copy = json.loads(json.dumps(DEFAULT_DB))
@@ -64,25 +66,31 @@ class TelegramDB:
                         if path and os.path.exists(path):
                             with open(path, "r", encoding="utf-8") as f:
                                 self.data = self._merge_defaults(json.load(f))
-                            print(f"[DB] Loaded from Telegram DB Channel (msg {pinned.id})")
+                            self._last_sync = time.time()
+                            print(f"[DB] Loaded from DB Channel (msg {pinned.id})")
                             return
                 except Exception as e:
-                    print(f"[DB] Could not load from DB channel: {e}")
+                    print(f"[DB] Load from channel failed: {e}")
 
             if os.path.exists(DB_FILE):
                 try:
                     with open(DB_FILE, "r", encoding="utf-8") as f:
                         self.data = self._merge_defaults(json.load(f))
-                    print("[DB] Loaded from local file.")
                 except Exception:
                     self.data = self._fresh_copy()
 
-    async def save(self, client: Client):
+    async def save(self, client: Client, force: bool = False):
         async with self.lock:
             with open(DB_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
 
+            self._unsynced += 1
             if not self.db_channel_id:
+                return
+
+            # Har lesson par Telegram DB upload nahi karega (10 lessons ya 90 sec par sync)
+            now = time.time()
+            if not force and self._unsynced < 10 and (now - self._last_sync) < 90:
                 return
 
             done_count = sum(len(v) for v in self.data["done"].values())
@@ -101,6 +109,8 @@ class TelegramDB:
                         message_id=self.pinned_msg_id,
                         media=InputMediaDocument(DB_FILE, caption=caption),
                     )
+                    self._unsynced = 0
+                    self._last_sync = now
                     return
             except Exception:
                 self.pinned_msg_id = None
@@ -118,27 +128,33 @@ class TelegramDB:
                     message_id=msg.id,
                     disable_notification=True,
                 )
+                self._unsynced = 0
+                self._last_sync = now
             except Exception as e:
-                print(f"[DB] Save to Telegram DB Channel failed: {e}")
+                print(f"[DB] Save to channel failed: {e}")
 
-    # ----- Convenience Methods -----
     def done_key(self, platform: str, course_id: str, chat_id: int) -> str:
         return f"{platform}:{course_id}:{chat_id}"
 
     def is_done(self, platform: str, course_id: str, chat_id: int, lesson_id: str) -> bool:
-        key = self.done_key(platform, course_id, chat_id)
-        return str(lesson_id) in self.data["done"].get(key, [])
+        return str(lesson_id) in self.data["done"].get(
+            self.done_key(platform, course_id, chat_id), []
+        )
 
     def mark_done(self, platform: str, course_id: str, chat_id: int, lesson_id: str):
-        key = self.done_key(platform, course_id, chat_id)
-        arr = self.data["done"].setdefault(key, [])
+        arr = self.data["done"].setdefault(
+            self.done_key(platform, course_id, chat_id), []
+        )
         lid = str(lesson_id)
         if lid not in arr:
             arr.append(lid)
 
     def get_batch_chat(self, platform: str, course_id: str) -> int:
-        bkey = f"{platform}:{course_id}"
-        return int(self.data["batch_chats"].get(bkey, self.data["settings"]["default_chat"]))
+        return int(
+            self.data["batch_chats"].get(
+                f"{platform}:{course_id}", self.data["settings"]["default_chat"]
+            )
+        )
 
     def set_batch_chat(self, platform: str, course_id: str, chat_id: int):
         self.data["batch_chats"][f"{platform}:{course_id}"] = int(chat_id)
