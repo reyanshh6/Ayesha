@@ -42,7 +42,7 @@ class NextToppersClient:
                 },
                 timeout=30.0,
                 follow_redirects=True,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=25, max_keepalive_connections=12),
             )
         return self._client
 
@@ -244,20 +244,19 @@ class NextToppersClient:
 
         return chapters
 
-    def _parse_download_urls(self, raw_dl) -> str:
+    def _parse_download_urls(self, raw_dl) -> dict[str, str]:
         if not raw_dl:
-            return ""
+            return {}
         arr = raw_dl
         if isinstance(raw_dl, str):
             try:
                 arr = json.loads(raw_dl)
             except Exception:
-                return ""
+                return {}
         if not isinstance(arr, list):
-            return ""
+            return {}
 
-        by_pref = {}
-        first_url = ""
+        by_q: dict[str, str] = {}
         for entry in arr:
             if not isinstance(entry, dict):
                 continue
@@ -265,16 +264,12 @@ class NextToppersClient:
             t = (entry.get("title") or "").lower()
             if not u:
                 continue
-            if not first_url:
-                first_url = u
-            for q in ("720", "480", "360", "240"):
+            for q in ("240", "360", "480", "720", "1080"):
                 if q in t:
-                    by_pref[q] = u
-
-        for q in ("720", "480", "360", "240"):
-            if q in by_pref:
-                return by_pref[q]
-        return first_url
+                    by_q[f"{q}p"] = u
+            if "default" not in by_q:
+                by_q["default"] = u
+        return by_q
 
     async def _collect_recursive(
         self,
@@ -301,19 +296,19 @@ class NextToppersClient:
 
                 raw_title = (it.get("title") or idata.get("title") or f"Lesson {eid}").strip()
                 title = f"[{prefix}] {raw_title}" if prefix else raw_title
-                fallback_url = self._parse_download_urls(idata.get("download_urls"))
+                dl_map = self._parse_download_urls(idata.get("download_urls"))
                 thumb = idata.get("thumbnail") or ""
 
                 self.lesson_ctx[f"{course_id}:{eid}"] = {
                     "file_type": ftype,
                     "title": title,
-                    "fallback_url": fallback_url,
+                    "dl_map": dl_map,
                     "thumbnail": thumb,
                 }
                 out_lessons.append(
                     {
                         "id": eid,
-                        "title": f"📄 {title}" if ftype == 1 else title,
+                        "title": title,
                         "durationSeconds": int(idata.get("duration") or 0),
                         "thumbnailUrl": thumb,
                     }
@@ -373,9 +368,10 @@ class NextToppersClient:
         payload = res.get("data") if (isinstance(res, dict) and isinstance(res.get("data"), dict)) else {}
         file_url = (payload.get("file_url") or "").strip()
         ftype = int(payload.get("file_type") or ctx.get("file_type") or 0)
+        dl_map = ctx.get("dl_map") or {}
 
-        if not file_url and ctx.get("fallback_url"):
-            file_url = ctx["fallback_url"]
+        if not file_url and dl_map:
+            file_url = dl_map.get("480p") or dl_map.get("360p") or dl_map.get("default") or ""
 
         if not file_url:
             err = res.get("_error") if isinstance(res, dict) else ""
@@ -386,19 +382,22 @@ class NextToppersClient:
 
         is_pdf = ftype == 1 or file_url.lower().split("?")[0].endswith(".pdf")
         if is_pdf:
-            clean_pdf_title = title.removeprefix("📄 ").strip()
             return {
                 "id": lesson_id,
-                "title": clean_pdf_title,
+                "title": title,
                 "video": {},
-                "pdfs": [{"title": clean_pdf_title, "url": file_url}],
+                "pdfs": [{"title": title, "url": file_url}],
             }
 
         yt_id = extract_youtube_id(file_url)
         if yt_id:
             video_obj = {"provider": "youtube", "youtubeId": yt_id}
         else:
-            video_obj = {"provider": "url", "url": file_url}
+            video_obj = {
+                "provider": "url",
+                "url": file_url,
+                "direct_qualities": dl_map,
+            }
 
         return {
             "id": lesson_id,
