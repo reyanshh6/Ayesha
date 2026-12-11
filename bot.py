@@ -6,8 +6,8 @@ import re
 import shutil
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urljoin
 
 import httpx
 from pyrogram import Client, filters, idle
@@ -22,16 +22,17 @@ from pyrogram.types import (
 from db import TelegramDB
 from extractors import PLATFORMS, get_client
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
-OWNER_ID = int(os.environ["OWNER_ID"])
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+API_ID = int(os.environ["API_ID"].strip())
+API_HASH = os.environ["API_HASH"].strip()
+OWNER_ID = int(os.environ["OWNER_ID"].strip())
 
 _db_env = os.environ.get("DB_CHANNEL_ID", "").strip()
 DB_CHANNEL_ID = int(_db_env) if _db_env.lstrip("-").isdigit() else None
 
 DOWNLOAD_ROOT = "downloads"
 os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
+BOT_START_TS = time.time()
 
 db = TelegramDB(DB_CHANNEL_ID, OWNER_ID)
 
@@ -45,26 +46,26 @@ batches_by_id: dict[str, dict[str, dict]] = {}
 subjects_cache: dict[str, list[dict]] = {}
 chapters_cache: dict[str, list[dict]] = {}
 
-media_http: httpx.AsyncClient | None = None
+cdn_http: httpx.AsyncClient | None = None
 
 
-def get_media_http() -> httpx.AsyncClient:
-    global media_http
-    if media_http is None or media_http.is_closed:
-        media_http = httpx.AsyncClient(
-            timeout=180.0,
+def get_cdn_http() -> httpx.AsyncClient:
+    global cdn_http
+    if cdn_http is None or cdn_http.is_closed:
+        cdn_http = httpx.AsyncClient(
+            http2=True,
+            timeout=60.0,
             follow_redirects=True,
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
         )
-    return media_http
+    return cdn_http
 
 
-# ---------- Render Keep-Alive Server ----------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v3.1 (RWA + Vidyagram + NextToppers) Running!")
+        self.wfile.write(b"StudyBee Turbo v4.0 (480p Fast Engine) Running!")
 
     def log_message(self, format, *args):
         return
@@ -75,7 +76,6 @@ def start_health_server():
     HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
 
 
-# ---------- Utilities ----------
 def sanitize_filename(name: str, max_len: int = 75) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|\n\r\t]+', " ", name or "file")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -90,17 +90,16 @@ def fmt_size(num_bytes: float) -> str:
     return f"{num_bytes:.1f} TB"
 
 
-def fmt_eta(seconds: float) -> str:
-    if seconds <= 0 or seconds > 86400:
-        return "--:--"
-    m, s = divmod(int(seconds), 60)
-    h, m = divmod(m, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
-
-
-def progress_bar(pct: float, length: int = 10) -> str:
-    filled = int(round(length * min(max(pct, 0.0), 100.0) / 100.0))
-    return "█" * filled + "░" * (length - filled)
+def fmt_uptime(seconds: float) -> str:
+    s = int(seconds)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m {s}s"
+    return f"{m}m {s}s"
 
 
 def apply_footer(text: str) -> str:
@@ -163,43 +162,165 @@ async def run_cmd(cmd: list[str]) -> tuple[int, str]:
     return proc.returncode, stderr.decode("utf-8", errors="ignore")
 
 
-async def stream_download(url: str, dest_path: str, progress_cb=None) -> bool:
+async def stream_download(url: str, dest_path: str) -> bool:
     try:
-        client = get_media_http()
+        client = get_cdn_http()
         async with client.stream("GET", url) as resp:
             if resp.status_code != 200:
                 return False
-            total = int(resp.headers.get("content-length") or 0)
-            downloaded = 0
             with open(dest_path, "wb") as f:
-                async for chunk in resp.aiter_bytes(chunk_size=524288):
+                async for chunk in resp.aiter_bytes(chunk_size=1048576):
                     if stop_current_event.is_set():
                         return False
                     f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total > 0:
-                        await progress_cb(downloaded, total)
         return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
     except Exception:
         return False
 
 
+def _attach_query(url: str, base_query: str) -> str:
+    if not base_query or "token=" in url:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{base_query}"
+
+
+def _pick_variant_uri(master_text: str, quality: str) -> str | None:
+    lines = [ln.strip() for ln in master_text.splitlines() if ln.strip()]
+    variants = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
+            nxt = lines[i + 1]
+            if nxt.startswith("#"):
+                continue
+            m_res = re.search(r"RESOLUTION=\d+x(\d+)", ln)
+            m_bw = re.search(r"BANDWIDTH=(\d+)", ln)
+            height = int(m_res.group(1)) if m_res else 0
+            bw = int(m_bw.group(1)) if m_bw else 0
+            variants.append((height, bw, nxt))
+
+    if not variants:
+        return None
+
+    variants.sort(key=lambda x: (x[0], x[1]))
+    cap = {"360p": 360, "480p": 480, "720p": 720, "1080p": 1080}.get(quality)
+    if cap:
+        under = [v for v in variants if 0 < v[0] <= cap]
+        if under:
+            return under[-1][2]
+        return variants[0][2]
+    return variants[-1][2]
+
+
+async def fast_parallel_hls_download(
+    master_url: str, out_path: str, work_dir: str, quality: str
+) -> bool:
+    seg_dir = os.path.join(work_dir, "segs")
+    os.makedirs(seg_dir, exist_ok=True)
+    client = get_cdn_http()
+    base_query = urllib.parse.urlsplit(master_url).query
+
+    try:
+        r_master = await client.get(master_url)
+        if r_master.status_code != 200:
+            return False
+        master_text = r_master.text
+
+        chosen_uri = _pick_variant_uri(master_text, quality)
+        if chosen_uri:
+            playlist_url = _attach_query(
+                urllib.parse.urljoin(master_url, chosen_uri), base_query
+            )
+            r_pl = await client.get(playlist_url)
+            if r_pl.status_code != 200:
+                return False
+            pl_text = r_pl.text
+        else:
+            playlist_url = master_url
+            pl_text = master_text
+
+        if "#EXT-X-KEY" in pl_text:
+            return False
+
+        seg_urls = [
+            _attach_query(urllib.parse.urljoin(playlist_url, ln.strip()), base_query)
+            for ln in pl_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not seg_urls:
+            return False
+
+        sem = asyncio.Semaphore(16)
+        seg_paths = [os.path.join(seg_dir, f"s_{i:05d}.ts") for i in range(len(seg_urls))]
+
+        async def fetch_seg(idx: int, s_url: str) -> bool:
+            dest = seg_paths[idx]
+            async with sem:
+                for attempt in range(3):
+                    if stop_current_event.is_set():
+                        return False
+                    try:
+                        resp = await client.get(s_url)
+                        if resp.status_code == 200 and resp.content:
+                            with open(dest, "wb") as f:
+                                f.write(resp.content)
+                            return True
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.35 * (attempt + 1))
+            return False
+
+        results = await asyncio.gather(*(fetch_seg(i, u) for i, u in enumerate(seg_urls)))
+        if not all(results) or stop_current_event.is_set():
+            return False
+
+        joined_ts = os.path.join(seg_dir, "joined.ts")
+        with open(joined_ts, "wb") as out_f:
+            for sp in seg_paths:
+                with open(sp, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=1048576)
+
+        code, _ = await run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                joined_ts,
+                "-c",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc",
+                "-movflags",
+                "+faststart",
+                out_path,
+            ]
+        )
+        return code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
+
+
 async def download_video(
-    video_info: dict, out_path: str, dl_progress_cb=None
+    video_info: dict, out_path: str, work_dir: str
 ) -> tuple[bool, str]:
     provider = (video_info.get("provider") or "").lower()
+    quality = db.data["settings"].get("quality", "480p")
+    cap_h = {"360p": 360, "480p": 480, "720p": 720, "1080p": 1080}.get(quality, 1080)
 
     if provider == "youtube" and video_info.get("youtubeId"):
-        yt_id = video_info["youtubeId"]
-        yt_url = f"https://www.youtube.com/watch?v={yt_id}"
+        yt_url = f"https://www.youtube.com/watch?v={video_info['youtubeId']}"
         cmd = [
             "yt-dlp",
             "-q",
             "--no-warnings",
             "-N",
-            "4",
+            "8",
             "-f",
-            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
+            f"bestvideo[height<={cap_h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={cap_h}][ext=mp4]/best",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -209,69 +330,70 @@ async def download_video(
         code, err = await run_cmd(cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return True, ""
-        return False, err[:200] or "YouTube download failed"
+        return False, err[:160] or "YouTube download failed"
 
-    url = video_info.get("url") or ""
-    if not url:
+    direct_q_map = video_info.get("direct_qualities") or {}
+    if isinstance(direct_q_map, dict) and quality in direct_q_map:
+        raw_mp4 = os.path.join(work_dir, "raw_direct.bin")
+        if await stream_download(direct_q_map[quality], raw_mp4):
+            code, _ = await run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    raw_mp4,
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    out_path,
+                ]
+            )
+            if os.path.exists(raw_mp4):
+                os.remove(raw_mp4)
+            if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return True, ""
+
+    raw_url = video_info.get("url") or ""
+    proxy_url = video_info.get("proxy_url") or ""
+    if not raw_url:
         return False, "No video URL"
 
-    lower_url = url.lower()
-
-    if ".m3u8" in lower_url or ".mpd" in lower_url or "hlsproxy.php" in lower_url:
-        ff_cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file,http,https,tcp,tls,crypto",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-            "-i",
-            url,
-            "-c",
-            "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
-            "-movflags",
-            "+faststart",
-            out_path,
-        ]
-        code, ff_err = await run_cmd(ff_cmd)
-        if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+    if ".m3u8" in raw_url.lower() or ".mpd" in raw_url.lower():
+        if await fast_parallel_hls_download(raw_url, out_path, work_dir, quality):
             return True, ""
 
         if stop_current_event.is_set():
             return False, "Stopped"
 
+        target_hls = proxy_url or raw_url
         yt_cmd = [
             "yt-dlp",
             "-q",
             "--no-warnings",
             "-N",
-            "4",
+            "12",
             "--retries",
             "4",
             "--fragment-retries",
             "4",
+            "-f",
+            f"bestvideo[height<={cap_h}]+bestaudio/best[height<={cap_h}]/best",
             "--merge-output-format",
             "mp4",
             "-o",
             out_path,
-            url,
+            target_hls,
         ]
-        code, yt_err = await run_cmd(yt_cmd)
+        code, err = await run_cmd(yt_cmd)
         if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return True, ""
+        return False, err[:160] or "HLS stream failed"
 
-        return False, (yt_err or ff_err)[:200] or "HLS stream failed"
-
-    ok = await stream_download(url, out_path, progress_cb=dl_progress_cb)
-    return (True, "") if ok else (False, "Direct download failed")
+    ok = await stream_download(raw_url, out_path)
+    return (True, "") if ok else (False, "Direct stream failed")
 
 
 async def prepare_thumb(thumb_url: str | None, work_dir: str) -> str | None:
@@ -328,33 +450,6 @@ async def get_video_meta(video_path: str) -> tuple[int, int, int]:
         return 0, 0, 0
 
 
-def make_progress_updater(status_msg: Message | None, header: str, action_label: str):
-    state = {"start": time.time(), "last_edit": 0.0}
-
-    async def callback(current: int, total: int):
-        if not status_msg or total <= 0:
-            return
-        now = time.time()
-        if now - state["last_edit"] < 6.0 and current < total:
-            return
-        state["last_edit"] = now
-        elapsed = max(now - state["start"], 0.1)
-        speed = current / elapsed
-        pct = (current / total) * 100
-        eta = (total - current) / speed if speed > 0 else 0
-        text = (
-            f"{header}\n\n"
-            f"{action_label}\n"
-            f"`[{progress_bar(pct)}]` **{pct:.1f}%**\n"
-            f"📦 `{fmt_size(current)} / {fmt_size(total)}` | ⚡ `{fmt_size(speed)}/s` | ⏱ `{fmt_eta(eta)}`\n"
-            f"🛑 Rokne ke liye `/stop` bhejo."
-        )
-        await safe_edit(status_msg, text)
-
-    return callback
-
-
-# ---------- Topics & Silent Pinned Index ----------
 async def get_or_create_topic(
     client: Client,
     dest_chat: int,
@@ -380,8 +475,7 @@ async def get_or_create_topic(
         db.data["topics"][tkey] = thread_id
         await db.save(client, force=True)
         return thread_id
-    except Exception as e:
-        print(f"[Topics] Failed in {dest_chat}: {e}")
+    except Exception:
         return None
 
 
@@ -459,11 +553,10 @@ async def update_pinned_index(
             message_id=sent.id,
             disable_notification=True,
         )
-    except Exception as e:
-        print(f"[Index] Failed: {e}")
+    except Exception:
+        pass
 
 
-# ---------- 3-Step Fresh-Link Fetch & Download ----------
 async def prepare_lesson_bundle(
     api,
     course_id: str,
@@ -505,7 +598,7 @@ async def prepare_lesson_bundle(
         if not isinstance(play_data, dict) or raw_play.get("_error"):
             last_reason = str(raw_play.get("_error") if isinstance(raw_play, dict) else "Empty play API")
             if attempt < 3:
-                await asyncio.sleep(3 * attempt)
+                await asyncio.sleep(2 * attempt)
                 continue
             break
 
@@ -516,9 +609,9 @@ async def prepare_lesson_bundle(
         has_pdf = any(p.get("url") for p in pdfs if isinstance(p, dict))
 
         if not has_video and not has_pdf:
-            last_reason = "No video/pdf links in response"
+            last_reason = "No video/pdf links"
             if attempt < 3:
-                await asyncio.sleep(3 * attempt)
+                await asyncio.sleep(2 * attempt)
                 continue
             break
 
@@ -537,7 +630,7 @@ async def prepare_lesson_bundle(
         if want_video:
             vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
             vid_path = os.path.join(job_dir, vid_name)
-            ok, err_msg = await download_video(video_info, vid_path)
+            ok, err_msg = await download_video(video_info, vid_path, job_dir)
             if not ok:
                 attempt_ok = False
                 last_reason = f"Video failed: {err_msg}"
@@ -566,8 +659,7 @@ async def prepare_lesson_bundle(
                 pdf_filename = f"{idx:02d}_{sanitize_filename(pdf_title)}{suffix}.pdf"
                 pdf_path = os.path.join(job_dir, pdf_filename)
 
-                ok_pdf = await stream_download(pdf_url, pdf_path)
-                if not ok_pdf:
+                if not await stream_download(pdf_url, pdf_path):
                     attempt_ok = False
                     last_reason = f"PDF failed: {pdf_title}"
                     break
@@ -595,106 +687,12 @@ async def prepare_lesson_bundle(
 
         shutil.rmtree(job_dir, ignore_errors=True)
         if attempt < 3 and not stop_current_event.is_set():
-            await asyncio.sleep(4 * attempt)
+            await asyncio.sleep(3 * attempt)
 
     shutil.rmtree(job_dir, ignore_errors=True)
     return {"status": "failed", "reason": last_reason}
 
 
-# ---------- Clean Channel Uploader ----------
-async def upload_prepared_bundle(
-    client: Client,
-    status_msg: Message | None,
-    dest_chat: int,
-    platform: str,
-    course_id: str,
-    batch_title: str,
-    subject_id: str,
-    subject_title: str,
-    chapter_id: str,
-    chapter_title: str,
-    lesson: dict,
-    idx: int,
-    total: int,
-    thread_id: int | None,
-    bundle: dict,
-    ensure_header_cb=None,
-) -> bool:
-    lesson_id = str(lesson.get("id", ""))
-    lesson_title = lesson.get("title") or f"Lesson {idx}"
-    job_dir = bundle.get("job_dir")
-    thread_kw = {"message_thread_id": thread_id} if thread_id else {}
-
-    header = (
-        f"⚡ **Pipeline Active ({idx}/{total})**\n"
-        f"📚 {batch_title[:42]}\n"
-        f"📖 {subject_title[:40]} → 📂 {chapter_title[:36]}\n"
-        f"🎬 `{idx:02d}. {lesson_title[:65]}`"
-    )
-
-    try:
-        if ensure_header_cb:
-            await ensure_header_cb()
-
-        vid_path = bundle.get("vid_path")
-        if vid_path and os.path.exists(vid_path):
-            size_mb = os.path.getsize(vid_path) / (1024 * 1024)
-            clean_caption = apply_footer(
-                f"🎬 **{idx:02d}. {lesson_title}**\n\n"
-                f"📂 {chapter_title}  •  📖 {subject_title}\n"
-                f"📚 {batch_title}"
-            )
-            if size_mb > 1990:
-                await safe_call(
-                    client.send_message,
-                    OWNER_ID,
-                    f"⚠️ **2GB Limit Skip:** `{lesson_title}` ({size_mb:.0f} MB)\n🔗 {bundle.get('vid_raw_url', '')}",
-                )
-            else:
-                up_cb = make_progress_updater(status_msg, header, "⬆️ **Uploading Video (Next lecture downloading in background)...**")
-                await safe_call(
-                    client.send_video,
-                    chat_id=dest_chat,
-                    video=vid_path,
-                    caption=clean_caption,
-                    duration=bundle.get("dur", 0),
-                    width=bundle.get("w", 0),
-                    height=bundle.get("h", 0),
-                    thumb=bundle.get("thumb_path"),
-                    file_name=bundle.get("vid_name") or "lecture.mp4",
-                    supports_streaming=True,
-                    progress=up_cb,
-                    **thread_kw,
-                )
-
-        for pitem in bundle.get("pdfs") or []:
-            if stop_current_event.is_set():
-                return False
-            ppath = pitem["path"]
-            if os.path.exists(ppath):
-                pdf_caption = apply_footer(
-                    f"📄 **{idx:02d}. {pitem['title']}**\n"
-                    f"📂 {chapter_title}  •  📖 {subject_title}"
-                )
-                await safe_call(
-                    client.send_document,
-                    chat_id=dest_chat,
-                    document=ppath,
-                    caption=pdf_caption,
-                    file_name=pitem["filename"],
-                    **thread_kw,
-                )
-
-        db.mark_done(platform, course_id, dest_chat, lesson_id)
-        db.remove_failed(platform, course_id, lesson_id, dest_chat)
-        await db.save(client, force=False)
-        return True
-    finally:
-        if job_dir:
-            shutil.rmtree(job_dir, ignore_errors=True)
-
-
-# ---------- Producer-Consumer Chapter Pipeline ----------
 async def process_chapter(
     client: Client,
     api,
@@ -709,16 +707,20 @@ async def process_chapter(
     chapter_title: str,
     topics_enabled: bool,
     job_failures: list[str],
+    lesson_range: tuple[int, int] | None = None,
 ) -> int:
     lessons = await api.get_lessons(course_id, subject_id, chapter_id)
     if not lessons:
         return 0
 
-    pending = [
-        (i, l)
-        for i, l in enumerate(lessons, start=1)
-        if not db.is_done(platform, course_id, dest_chat, str(l.get("id", "")))
-    ]
+    total = len(lessons)
+    pending = []
+    for i, l in enumerate(lessons, start=1):
+        if lesson_range and not (lesson_range[0] <= i <= lesson_range[1]):
+            continue
+        if not db.is_done(platform, course_id, dest_chat, str(l.get("id", ""))):
+            pending.append((i, l))
+
     if not pending:
         return 0
 
@@ -727,8 +729,9 @@ async def process_chapter(
     )
     thread_kw = {"message_thread_id": thread_id} if thread_id else {}
     header_sent = {"done": False}
-    total = len(lessons)
     mode = db.data["settings"].get("mode", "all")
+    quality = db.data["settings"].get("quality", "480p")
+    worker_count = max(1, min(4, int(db.data["settings"].get("workers", 2))))
 
     async def ensure_chapter_header():
         if header_sent["done"]:
@@ -739,7 +742,7 @@ async def process_chapter(
             dest_chat,
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📂 **Chapter: {chapter_title}**\n"
-            f"📖 {subject_title}  •  🎬 {total} Lectures\n"
+            f"📖 {subject_title}  •  🎬 {total} Lectures ({quality.upper()})\n"
             f"━━━━━━━━━━━━━━━━━━━━",
             **thread_kw,
         )
@@ -748,50 +751,46 @@ async def process_chapter(
             client, dest_chat, platform, course_id, batch_title, subject_title, chapter_title, jump_link
         )
 
-    prefetch_q: asyncio.Queue = asyncio.Queue(maxsize=2)
-    uploaded = 0
+    dl_sem = asyncio.Semaphore(worker_count)
+    turn_events = [asyncio.Event() for _ in range(len(pending) + 1)]
+    turn_events[0].set()
+    stats = {"uploaded": 0, "last_ui": 0.0}
 
-    async def producer():
+    async def worker_task(pos: int, idx: int, lesson: dict):
+        bundle = {"status": "stopped"}
         try:
-            for idx, lesson in pending:
-                if stop_current_event.is_set():
-                    break
-                if prefetch_q.empty():
-                    await safe_edit(
-                        status_msg,
-                        f"⬇️ **Fetching & Downloading ({idx}/{total})...**\n"
-                        f"📂 {chapter_title[:45]}\n"
-                        f"🎬 `{idx:02d}. {(lesson.get('title') or '')[:65]}`",
+            while db.data["settings"].get("paused") and not stop_current_event.is_set():
+                await asyncio.sleep(2)
+
+            async with dl_sem:
+                if not stop_current_event.is_set():
+                    now = time.time()
+                    if now - stats["last_ui"] > 4.5:
+                        stats["last_ui"] = now
+                        await safe_edit(
+                            status_msg,
+                            f"⚡ **Turbo v4.0 ({worker_count}x Parallel | {quality.upper()})**\n"
+                            f"📂 {chapter_title[:42]}\n"
+                            f"📥 Downloading `{idx}/{total}` | ✅ Uploaded: `{stats['uploaded']}`\n"
+                            f"⏸ `/pause` | 🛑 `/stop`",
+                        )
+                    bundle = await prepare_lesson_bundle(
+                        api, course_id, subject_id, chapter_id, lesson, idx, mode
                     )
-                bundle = await prepare_lesson_bundle(
-                    api, course_id, subject_id, chapter_id, lesson, idx, mode
-                )
-                await prefetch_q.put((idx, lesson, bundle))
-        finally:
-            await prefetch_q.put(None)
 
-    prod_task = asyncio.create_task(producer())
+            await turn_events[pos].wait()
 
-    try:
-        while True:
-            item = await prefetch_q.get()
-            if item is None:
-                break
+            while db.data["settings"].get("paused") and not stop_current_event.is_set():
+                await asyncio.sleep(2)
 
-            idx, lesson, bundle = item
-            status = bundle.get("status")
+            if stop_current_event.is_set() or bundle.get("status") in ("stopped", "filtered"):
+                return
 
-            if stop_current_event.is_set() or status == "stopped":
-                if bundle.get("job_dir"):
-                    shutil.rmtree(bundle["job_dir"], ignore_errors=True)
-                continue
+            lesson_id = str(lesson.get("id", ""))
+            lesson_title = lesson.get("title") or f"Lesson {idx}"
 
-            if status == "filtered":
-                continue
-
-            if status == "failed":
+            if bundle.get("status") == "failed":
                 reason = bundle.get("reason") or "Failed after 3 retries"
-                l_title = lesson.get("title") or f"Lesson {idx}"
                 db.add_failed(
                     {
                         "platform": platform,
@@ -801,45 +800,91 @@ async def process_chapter(
                         "subject_title": subject_title,
                         "chapter_id": chapter_id,
                         "chapter_title": chapter_title,
-                        "lesson_id": str(lesson.get("id", "")),
-                        "lesson_title": l_title,
+                        "lesson_id": lesson_id,
+                        "lesson_title": lesson_title,
                         "chat_id": dest_chat,
                         "reason": reason,
                     }
                 )
-                job_failures.append(f"• `{idx:02d}. {l_title[:45]}` ({reason[:45]})")
-                continue
+                job_failures.append(f"• `{idx:02d}. {lesson_title[:45]}` ({reason[:40]})")
+                return
 
-            ok = await upload_prepared_bundle(
-                client,
-                status_msg,
-                dest_chat,
-                platform,
-                course_id,
-                batch_title,
-                subject_id,
-                subject_title,
-                chapter_id,
-                chapter_title,
-                lesson,
-                idx,
-                total,
-                thread_id,
-                bundle,
-                ensure_header_cb=ensure_chapter_header,
-            )
-            if ok:
-                uploaded += 1
-    finally:
-        if not prod_task.done():
-            prod_task.cancel()
-        while not prefetch_q.empty():
-            leftover = prefetch_q.get_nowait()
-            if leftover and isinstance(leftover[2], dict) and leftover[2].get("job_dir"):
-                shutil.rmtree(leftover[2]["job_dir"], ignore_errors=True)
+            await ensure_chapter_header()
 
+            vid_count = 0
+            pdf_count = 0
+            total_bytes = 0
+
+            vid_path = bundle.get("vid_path")
+            if vid_path and os.path.exists(vid_path):
+                fsize = os.path.getsize(vid_path)
+                size_mb = fsize / (1024 * 1024)
+                caption = apply_footer(
+                    f"🎬 **{idx:02d}. {lesson_title}**\n\n"
+                    f"📂 {chapter_title}  •  📖 {subject_title}\n"
+                    f"📚 {batch_title} ({quality.upper()})"
+                )
+                if size_mb > 1990:
+                    await safe_call(
+                        client.send_message,
+                        OWNER_ID,
+                        f"⚠️ **2GB Limit Skip:** `{lesson_title}` ({size_mb:.0f} MB)",
+                    )
+                else:
+                    await safe_call(
+                        client.send_video,
+                        chat_id=dest_chat,
+                        video=vid_path,
+                        caption=caption,
+                        duration=bundle.get("dur", 0),
+                        width=bundle.get("w", 0),
+                        height=bundle.get("h", 0),
+                        thumb=bundle.get("thumb_path"),
+                        file_name=bundle.get("vid_name") or "lecture.mp4",
+                        supports_streaming=True,
+                        **thread_kw,
+                    )
+                    vid_count += 1
+                    total_bytes += fsize
+
+            for pitem in bundle.get("pdfs") or []:
+                if stop_current_event.is_set():
+                    break
+                ppath = pitem["path"]
+                if os.path.exists(ppath):
+                    psize = os.path.getsize(ppath)
+                    pdf_caption = apply_footer(
+                        f"📄 **{idx:02d}. {pitem['title']}**\n"
+                        f"📂 {chapter_title}  •  📖 {subject_title}"
+                    )
+                    await safe_call(
+                        client.send_document,
+                        chat_id=dest_chat,
+                        document=ppath,
+                        caption=pdf_caption,
+                        file_name=pitem["filename"],
+                        **thread_kw,
+                    )
+                    pdf_count += 1
+                    total_bytes += psize
+
+            db.mark_done(platform, course_id, dest_chat, lesson_id)
+            db.remove_failed(platform, course_id, lesson_id, dest_chat)
+            db.add_stat(videos=vid_count, pdfs=pdf_count, size_bytes=total_bytes)
+            stats["uploaded"] += 1
+            await db.save(client, force=False)
+        finally:
+            if isinstance(bundle, dict) and bundle.get("job_dir"):
+                shutil.rmtree(bundle["job_dir"], ignore_errors=True)
+            turn_events[pos + 1].set()
+
+    tasks = [
+        asyncio.create_task(worker_task(pos, idx, lesson))
+        for pos, (idx, lesson) in enumerate(pending)
+    ]
+    await asyncio.gather(*tasks)
     await db.save(client, force=True)
-    return uploaded
+    return stats["uploaded"]
 
 
 async def process_subject(
@@ -900,7 +945,6 @@ async def process_subject(
     return count
 
 
-# ---------- Queue Worker & Auto-Watch ----------
 async def enqueue_job(job: dict) -> int:
     queued_jobs_view.append(job)
     await job_queue.put(job)
@@ -920,13 +964,17 @@ async def queue_worker(client: Client):
         notify_chat = job.get("notify_chat", OWNER_ID)
         is_auto = job.get("is_auto", False)
         job_failures: list[str] = []
+        t_start = time.time()
 
         try:
             if not is_auto:
+                q_now = db.data["settings"].get("quality", "480p").upper()
+                w_now = db.data["settings"].get("workers", 2)
                 status_msg = await safe_call(
                     client.send_message,
                     notify_chat,
-                    f"🚀 **Pipeline Started:** {job['label']}\n🎯 Target Chat: `{job.get('chat_id', '')}`",
+                    f"🚀 **Turbo v4.0 Started:** {job['label']}\n"
+                    f"🎯 Target: `{job.get('chat_id', '')}` | 🎞 `{q_now}` | ⚙️ `{w_now}x`",
                 )
 
             jtype = job["type"]
@@ -974,25 +1022,53 @@ async def queue_worker(client: Client):
                         fitem["subject_title"],
                         t_en,
                     )
-                    ok = await upload_prepared_bundle(
-                        client,
-                        status_msg,
-                        int(fitem["chat_id"]),
-                        fitem["platform"],
-                        fitem["course_id"],
-                        fitem["batch_title"],
-                        fitem["subject_id"],
-                        fitem["subject_title"],
-                        fitem["chapter_id"],
-                        fitem["chapter_title"],
-                        lesson_dict,
-                        i,
-                        total,
-                        thread_id,
-                        bundle,
-                    )
-                    if ok:
+                    thread_kw = {"message_thread_id": thread_id} if thread_id else {}
+                    try:
+                        vid_path = bundle.get("vid_path")
+                        if vid_path and os.path.exists(vid_path):
+                            await safe_call(
+                                client.send_video,
+                                chat_id=int(fitem["chat_id"]),
+                                video=vid_path,
+                                caption=apply_footer(
+                                    f"🎬 **{i:02d}. {fitem['lesson_title']}**\n\n"
+                                    f"📂 {fitem['chapter_title']}  •  📖 {fitem['subject_title']}\n"
+                                    f"📚 {fitem['batch_title']}"
+                                ),
+                                duration=bundle.get("dur", 0),
+                                width=bundle.get("w", 0),
+                                height=bundle.get("h", 0),
+                                thumb=bundle.get("thumb_path"),
+                                file_name=bundle.get("vid_name") or "lecture.mp4",
+                                supports_streaming=True,
+                                **thread_kw,
+                            )
+                        for pitem in bundle.get("pdfs") or []:
+                            if os.path.exists(pitem["path"]):
+                                await safe_call(
+                                    client.send_document,
+                                    chat_id=int(fitem["chat_id"]),
+                                    document=pitem["path"],
+                                    caption=apply_footer(f"📄 **{i:02d}. {pitem['title']}**"),
+                                    file_name=pitem["filename"],
+                                    **thread_kw,
+                                )
+                        db.mark_done(
+                            fitem["platform"],
+                            fitem["course_id"],
+                            int(fitem["chat_id"]),
+                            fitem["lesson_id"],
+                        )
+                        db.remove_failed(
+                            fitem["platform"],
+                            fitem["course_id"],
+                            fitem["lesson_id"],
+                            int(fitem["chat_id"]),
+                        )
                         uploaded += 1
+                    finally:
+                        if bundle.get("job_dir"):
+                            shutil.rmtree(bundle["job_dir"], ignore_errors=True)
             else:
                 platform = job["platform"]
                 api = get_client(platform)
@@ -1046,12 +1122,16 @@ async def queue_worker(client: Client):
                         job["chapter_title"],
                         topics_enabled,
                         job_failures,
+                        lesson_range=job.get("lesson_range"),
                     )
 
             await db.save(client, force=True)
+            elapsed_min = (time.time() - t_start) / 60.0
 
             if stop_current_event.is_set():
-                await safe_edit(status_msg, f"🛑 **Stopped:** {job['label']}\n✅ Uploaded: `{uploaded}`")
+                await safe_edit(
+                    status_msg, f"🛑 **Stopped:** {job['label']}\n✅ Uploaded: `{uploaded}`"
+                )
             elif is_auto:
                 if uploaded > 0:
                     await safe_call(
@@ -1062,19 +1142,18 @@ async def queue_worker(client: Client):
             else:
                 await safe_edit(
                     status_msg,
-                    f"✅ **Complete:** {job['label']}\n📦 Uploaded cleanly: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
+                    f"✅ **Complete:** {job['label']}\n"
+                    f"📦 Uploaded: `{uploaded}` lessons in `{elapsed_min:.1f} min`\n"
+                    f"⚠️ Pending Failed: `{len(db.data['failed'])}`",
                 )
 
             if job_failures:
                 preview = "\n".join(job_failures[:15])
-                more = f"\n...aur {len(job_failures) - 15} aur items" if len(job_failures) > 15 else ""
+                more = f"\n...aur {len(job_failures) - 15} items" if len(job_failures) > 15 else ""
                 await safe_call(
                     client.send_message,
                     OWNER_ID,
-                    f"⚠️ **Owner DM Error Report — {job['label']}**\n"
-                    f"(Channel me koi error spam nahi bheja gaya hai)\n\n"
-                    f"{preview}{more}\n\n"
-                    f"Dobara try karne ke liye `/retry` bhejo.",
+                    f"⚠️ **Owner DM Error Report — {job['label']}**\n\n{preview}{more}\n\nRetry ke liye `/retry` bhejo.",
                 )
 
         except Exception as e:
@@ -1119,7 +1198,6 @@ async def auto_watch_loop():
         await asyncio.sleep(hours * 3600)
 
 
-# ---------- Browse Cache ----------
 async def ensure_batches(platform: str, force: bool = False) -> list[dict]:
     if force or platform not in batches_cache:
         api = get_client(platform)
@@ -1145,9 +1223,8 @@ async def ensure_chapters(platform: str, course_id: str, subject_id: str) -> lis
     return chapters_cache[key]
 
 
-# ---------- Bot Init & Commands ----------
 app = Client(
-    "studybee_pro_v3",
+    "studybee_turbo_v4",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
@@ -1176,21 +1253,24 @@ def platforms_keyboard():
 @app.on_message(filters.command("start") & owner_only())
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
+    st = db.data.get("stats", {})
     await message.reply_text(
-        "⚡ **StudyBee Pro Uploader v3.1 (RWA + Vidyagram + Next Toppers)**\n\n"
+        "⚡ **StudyBee Turbo v4.0 (480p Fast Engine)**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
-        f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
-        f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
-        f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`\n\n"
+        f"🎞 **Quality:** `{s.get('quality', '480p').upper()}` | ⚙️ **Workers:** `{s.get('workers', 2)}x`\n"
+        f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
+        f"👀 **Watched:** `{len(db.data['watched'])}` | ⚠️ **Failed:** `{len(db.data['failed'])}`\n"
+        f"📊 **Uploaded:** `{st.get('total_videos', 0)}` Videos, `{st.get('total_pdfs', 0)}` PDFs\n\n"
         "**Commands:**\n"
-        "• `/search <naam>` — Sabhi active platforms me batch dhoondho\n"
-        "• `/search nt abhay` | `/search vg aditya` | `/search rwa ssc`\n"
-        "• `/testnt` | `/testvg` — Platform chain test\n"
-        "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
+        "• `/search <naam>` | `/search vg|nt|rwa <naam>`\n"
+        "• `/quality 360p|480p|720p|1080p|best` (Default: 480p)\n"
+        "• `/workers 1|2|3|4` — Parallel speed\n"
+        "• `/setchat <id>` / `/resetchat` — Upload target\n"
         "• `/mode all|video|pdf` — Media filter\n"
-        "• `/setfooter <text|off>` — Caption footer\n"
-        "• `/topics on|off` — Supergroup Topics mode\n"
+        "• `/topics on|off` / `/setfooter <text|off>`\n"
         "• `/watched` / `/checknow` / `/watchinterval <h>`\n"
+        "• `/stats` / `/backup` — Analytics & JSON backup\n"
+        "• `/pause` / `/resume` — Pause/Resume queue\n"
         "• `/queue` / `/clearqueue` / `/retry`\n"
         "• `/stop` / `/stopall` — Upload roko\n\n"
         "Neeche se Platform chuno:",
@@ -1198,12 +1278,74 @@ async def cmd_start(_, message: Message):
     )
 
 
+@app.on_message(filters.command("quality") & owner_only())
+async def cmd_quality(client: Client, message: Message):
+    parts = message.text.split(maxsplit=1)
+    valid = ("360p", "480p", "720p", "1080p", "best")
+    if len(parts) < 2 or parts[1].strip().lower() not in valid:
+        await message.reply_text("Use: `/quality 360p`, `/quality 480p`, `/quality 720p`, `/quality 1080p`, ya `/quality best`")
+        return
+    db.data["settings"]["quality"] = parts[1].strip().lower()
+    await db.save(client, force=True)
+    await message.reply_text(f"✅ Sabhi batches ke liye default quality set: `{db.data['settings']['quality'].upper()}`")
+
+
+@app.on_message(filters.command("workers") & owner_only())
+async def cmd_workers(client: Client, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit() or not (1 <= int(parts[1].strip()) <= 4):
+        await message.reply_text("Use: `/workers 2` (1 se 4 ke beech — Northflank par 3, Render par 2 best hai)")
+        return
+    db.data["settings"]["workers"] = int(parts[1].strip())
+    await db.save(client, force=True)
+    await message.reply_text(f"✅ Parallel download workers set: `{db.data['settings']['workers']}x`")
+
+
+@app.on_message(filters.command("pause") & owner_only())
+async def cmd_pause(client: Client, message: Message):
+    db.data["settings"]["paused"] = True
+    await db.save(client, force=True)
+    await message.reply_text("⏸ **Queue Paused!** Current download ruk gaya hai. Wapas chalane ke liye `/resume` bhejo.")
+
+
+@app.on_message(filters.command("resume") & owner_only())
+async def cmd_resume(client: Client, message: Message):
+    db.data["settings"]["paused"] = False
+    await db.save(client, force=True)
+    await message.reply_text("▶️ **Queue Resumed!** Upload phir se shuru ho gaya hai.")
+
+
+@app.on_message(filters.command("stats") & owner_only())
+async def cmd_stats(_, message: Message):
+    st = db.data.get("stats", {})
+    await message.reply_text(
+        "📊 **StudyBee Turbo v4.0 Stats**\n\n"
+        f"⏱ **Uptime:** `{fmt_uptime(time.time() - BOT_START_TS)}`\n"
+        f"🎬 **Total Videos Uploaded:** `{st.get('total_videos', 0)}`\n"
+        f"📄 **Total PDFs Uploaded:** `{st.get('total_pdfs', 0)}`\n"
+        f"💾 **Total Data Transferred:** `{fmt_size(st.get('total_bytes', 0))}`\n"
+        f"🎞 **Active Quality:** `{db.data['settings'].get('quality', '480p').upper()}`\n"
+        f"⚙️ **Parallel Workers:** `{db.data['settings'].get('workers', 2)}x`\n"
+        f"👀 **Watched Batches:** `{len(db.data['watched'])}`\n"
+        f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`"
+    )
+
+
+@app.on_message(filters.command("backup") & owner_only())
+async def cmd_backup(client: Client, message: Message):
+    await db.save(client, force=True)
+    raw = json.dumps(db.data, ensure_ascii=False, indent=2).encode("utf-8")
+    buf = io.BytesIO(raw)
+    buf.name = "studybee_backup.json"
+    await message.reply_document(buf, caption="✅ Complete StudyBee DB Backup (Bindings, Done list, Auto-Watch)")
+
+
 @app.on_message(filters.command("search") & owner_only())
 async def cmd_search(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text(
-            "Use:\n• `/search abhay` (Sabhi platforms)\n• `/search nt nirbhay`\n• `/search vg railway`\n• `/search rwa ssc`"
+            "Use:\n• `/search aditya` (Sabhi platforms)\n• `/search nt nirbhay`\n• `/search vg railway`\n• `/search rwa ssc`"
         )
         return
 
@@ -1249,116 +1391,6 @@ async def cmd_search(_, message: Message):
         f"🔍 **`{q}` ke {total_found} results (top {len(rows)}):**",
         reply_markup=InlineKeyboardMarkup(rows),
     )
-
-
-@app.on_message(filters.command("testnt") & owner_only())
-async def cmd_testnt(_, message: Message):
-    msg = await message.reply_text("🧪 Testing Next Toppers full chain...")
-    nt = get_client("nt")
-    out = []
-    try:
-        batches = await nt.get_batches()
-        out.append(f"Batches: {len(batches)}")
-        for b in batches[:5]:
-            subjs = await nt.get_subjects(b["id"])
-            if subjs:
-                out.append(f"Active Batch: {b}")
-                out.append(f"Subjects ({len(subjs)}): {subjs[:3]}")
-                chaps = await nt.get_chapters(b["id"], subjs[0]["id"])
-                out.append(f"Chapters ({len(chaps)}): {chaps[:3]}")
-                if chaps:
-                    lessons = await nt.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
-                    out.append(f"Lessons ({len(lessons)}): {lessons[:2]}")
-                    if lessons:
-                        play = await nt.get_lesson_play(
-                            b["id"], lessons[0]["id"], subject_id=subjs[0]["id"], chapter_id=chaps[0]["id"]
-                        )
-                        out.append(f"Play Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
-                break
-    except Exception as e:
-        out.append(f"Error: {e}")
-
-    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
-    buf.name = "nt_test.txt"
-    await msg.delete()
-    await message.reply_document(buf, caption="Next Toppers full test report")
-
-
-@app.on_message(filters.command("testvg") & owner_only())
-async def cmd_testvg(_, message: Message):
-    msg = await message.reply_text("🧪 Testing Vidyagram full chain...")
-    vg = get_client("vidyagram")
-    out = []
-    try:
-        batches = await vg.get_batches()
-        out.append(f"Batches: {len(batches)}")
-        if batches:
-            b = batches[0]
-            out.append(f"Sample Batch: {b}")
-            subjs = await vg.get_subjects(b["id"])
-            out.append(f"Subjects ({len(subjs)}): {subjs[:3]}")
-            if subjs:
-                chaps = await vg.get_chapters(b["id"], subjs[0]["id"])
-                out.append(f"Chapters ({len(chaps)}): {chaps[:3]}")
-                if chaps:
-                    lessons = await vg.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
-                    out.append(f"Lessons ({len(lessons)}): {lessons[:2]}")
-                    if lessons:
-                        play = await vg.get_lesson_play(
-                            b["id"], lessons[0]["id"], subject_id=subjs[0]["id"], chapter_id=chaps[0]["id"]
-                        )
-                        out.append(f"Play Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
-    except Exception as e:
-        out.append(f"Error: {e}")
-
-    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
-    buf.name = "vg_test.txt"
-    await msg.delete()
-    await message.reply_document(buf, caption="Vidyagram full test report")
-
-
-@app.on_message(filters.command("scan") & owner_only())
-async def cmd_scan(_, message: Message):
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.reply_text("Use: `/scan https://example.com/`")
-        return
-    url = parts[1].strip()
-    msg = await message.reply_text(f"🔍 Scanning `{url}` ...")
-    lines = [f"URL: {url}"]
-    try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            )
-        }
-        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=25.0) as c:
-            r = await c.get(url)
-            lines.append(f"Status: {r.status_code}")
-            lines.append(f"Final URL: {r.url}")
-            html = r.text
-            scripts = [urljoin(str(r.url), s) for s in re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html)]
-            pat = re.compile(r'https?://[^\s"\'<>`]+|/[a-zA-Z0-9_\-/]*?(?:api|batch|course|pw|study|stream|video)[^\s"\'<>`]*')
-            found = set(pat.findall(html))
-            for sc in scripts[:8]:
-                try:
-                    sr = await c.get(sc)
-                    if sr.status_code == 200:
-                        found.update(pat.findall(sr.text))
-                except Exception:
-                    pass
-            lines.append("\n--- DETECTED ENDPOINTS ---")
-            lines.extend(sorted(found)[:120])
-            lines.append("\n--- HTML PREVIEW ---")
-            lines.append(html[:1500])
-    except Exception as e:
-        lines.append(f"Error: {e}")
-
-    buf = io.BytesIO("\n".join(lines).encode("utf-8"))
-    buf.name = "scan_report.txt"
-    await msg.delete()
-    await message.reply_document(buf, caption="Scan report")
 
 
 @app.on_message(filters.command("setchat") & owner_only())
@@ -1514,7 +1546,6 @@ async def cmd_stopall(_, message: Message):
     await message.reply_text("🛑 Current job + puri queue rok di gayi.")
 
 
-# ---------- Callbacks ----------
 def build_batches_kb(platform: str, items: list[dict], page: int, per_page: int = 8):
     start, end = page * per_page, (page + 1) * per_page
     rows = [
@@ -1552,7 +1583,7 @@ async def render_batch_view(cb: CallbackQuery, platform: str, course_id: str, pa
     start, end = page * per_page, (page + 1) * per_page
 
     rows = [
-        [InlineKeyboardButton("⬇️ Queue FULL BATCH (Kram se)", callback_data=f"qb:{platform}:{course_id}")],
+        [InlineKeyboardButton("⚡ Queue FULL BATCH (Turbo 480p)", callback_data=f"qb:{platform}:{course_id}")],
         [
             InlineKeyboardButton(
                 f"👀 Auto-Watch: {'ON ✅' if is_watched else 'OFF'}",
@@ -1565,9 +1596,13 @@ async def render_batch_view(cb: CallbackQuery, platform: str, course_id: str, pa
         ],
         [
             InlineKeyboardButton(
-                "📌 Bind Default Chat to This Batch",
+                "📌 Bind Default Chat",
                 callback_data=f"bc:{platform}:{course_id}:{page}",
-            )
+            ),
+            InlineKeyboardButton(
+                "🔄 Reset Done",
+                callback_data=f"rb:{platform}:{course_id}:{page}",
+            ),
         ],
     ]
 
@@ -1655,7 +1690,9 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         else:
             title = (batches_by_id.get(platform, {}).get(course_id) or {}).get("title", f"Batch {course_id}")
             db.data["watched"][bkey] = {"platform": platform, "course_id": course_id, "title": title}
-            await cb.answer("Auto-Watch ON!", show_alert=True)
+            if bkey not in db.data["batch_chats"]:
+                db.set_batch_chat(platform, course_id, db.data["settings"]["default_chat"])
+            await cb.answer("Auto-Watch ON & Chat Auto-Bound!", show_alert=True)
         await db.save(client, force=True)
         await render_batch_view(cb, platform, course_id, page)
         return
@@ -1674,6 +1711,15 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         db.set_batch_chat(platform, course_id, default_chat)
         await db.save(client, force=True)
         await cb.answer(f"Bound to {default_chat}!", show_alert=True)
+        await render_batch_view(cb, platform, course_id, page)
+        return
+
+    if act == "rb":
+        platform, course_id, page = parts[1], parts[2], int(parts[3])
+        assigned_chat = db.get_batch_chat(platform, course_id)
+        removed = db.reset_batch_progress(platform, course_id, assigned_chat)
+        await db.save(client, force=True)
+        await cb.answer(f"Reset {removed} done lessons! Ab dubara download kar sakte ho.", show_alert=True)
         await render_batch_view(cb, platform, course_id, page)
         return
 
@@ -1699,7 +1745,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         rows = [
             [
                 InlineKeyboardButton(
-                    "⬇️ Queue FULL SUBJECT (Kram se)",
+                    "⚡ Queue FULL SUBJECT (Turbo)",
                     callback_data=f"qs:{platform}:{course_id}:{subject_id}",
                 )
             ]
@@ -1810,7 +1856,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v3.1 (RWA + Vidyagram + NextToppers) Started!")
+    print("⚡ StudyBee Turbo v4.0 (480p Fast Engine) Live!")
     await idle()
     worker.cancel()
     watcher.cancel()
