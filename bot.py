@@ -64,7 +64,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Bot v3.0 Pro Pipeline Running!")
+        self.wfile.write(b"StudyBee Bot v3.1 (RWA + Vidyagram + NextToppers) Running!")
 
     def log_message(self, format, *args):
         return
@@ -107,6 +107,14 @@ def apply_footer(text: str) -> str:
     footer = (db.data["settings"].get("footer") or "").strip()
     full = f"{text}\n\n{footer}" if footer else text
     return full[:1020]
+
+
+def platform_tag(platform: str) -> str:
+    if platform == "vidyagram":
+        return "VG"
+    if platform == "nt":
+        return "NT"
+    return platform.upper()
 
 
 async def safe_call(fn, *args, **kwargs):
@@ -209,7 +217,6 @@ async def download_video(
 
     lower_url = url.lower()
 
-    # Fast single-process ffmpeg remux for HLS/DASH streams (ideal for Render 512MB RAM)
     if ".m3u8" in lower_url or ".mpd" in lower_url or "hlsproxy.php" in lower_url:
         ff_cmd = [
             "ffmpeg",
@@ -241,7 +248,6 @@ async def download_video(
         if stop_current_event.is_set():
             return False, "Stopped"
 
-        # Fallback to yt-dlp with 4 lightweight threads
         yt_cmd = [
             "yt-dlp",
             "-q",
@@ -467,10 +473,6 @@ async def prepare_lesson_bundle(
     idx: int,
     mode: str,
 ) -> dict:
-    """
-    Fetches fresh signed URLs and downloads video + PDFs locally.
-    Retries up to 3 times with fresh API calls before marking failed.
-    """
     lesson_id = str(lesson.get("id", ""))
     lesson_title = lesson.get("title") or f"Lesson {idx}"
     safe_lid = sanitize_filename(lesson_id, max_len=28)
@@ -532,7 +534,6 @@ async def prepare_lesson_bundle(
         thumb_path = None
         attempt_ok = True
 
-        # 1. Video Download
         if want_video:
             vid_name = f"{idx:02d}_{sanitize_filename(lesson_title)}.mp4"
             vid_path = os.path.join(job_dir, vid_name)
@@ -551,7 +552,6 @@ async def prepare_lesson_bundle(
                         or 0
                     )
 
-        # 2. PDFs Download
         downloaded_pdfs = []
         if attempt_ok and want_pdf:
             for p_idx, pdf in enumerate(pdfs, start=1):
@@ -636,7 +636,6 @@ async def upload_prepared_bundle(
         if ensure_header_cb:
             await ensure_header_cb()
 
-        # 1. Upload Video (Clean minimal caption)
         vid_path = bundle.get("vid_path")
         if vid_path and os.path.exists(vid_path):
             size_mb = os.path.getsize(vid_path) / (1024 * 1024)
@@ -668,7 +667,6 @@ async def upload_prepared_bundle(
                     **thread_kw,
                 )
 
-        # 2. Upload PDFs (Clean minimal caption)
         for pitem in bundle.get("pdfs") or []:
             if stop_current_event.is_set():
                 return False
@@ -750,7 +748,6 @@ async def process_chapter(
             client, dest_chat, platform, course_id, batch_title, subject_title, chapter_title, jump_link
         )
 
-    # Buffer size 2: 1 uploading + 1 prefetched ready + 1 actively downloading
     prefetch_q: asyncio.Queue = asyncio.Queue(maxsize=2)
     uploaded = 0
 
@@ -836,7 +833,6 @@ async def process_chapter(
     finally:
         if not prod_task.done():
             prod_task.cancel()
-        # Drain and clean any remaining prefetched temp files
         while not prefetch_q.empty():
             leftover = prefetch_q.get_nowait()
             if leftover and isinstance(leftover[2], dict) and leftover[2].get("job_dir"):
@@ -1069,7 +1065,6 @@ async def queue_worker(client: Client):
                     f"✅ **Complete:** {job['label']}\n📦 Uploaded cleanly: `{uploaded}`\n⚠️ Pending Failed: `{len(db.data['failed'])}`",
                 )
 
-            # Send clean error summary ONLY to Owner DM (never in target channel)
             if job_failures:
                 preview = "\n".join(job_failures[:15])
                 more = f"\n...aur {len(job_failures) - 15} aur items" if len(job_failures) > 15 else ""
@@ -1182,15 +1177,15 @@ def platforms_keyboard():
 async def cmd_start(_, message: Message):
     s = db.data["settings"]
     await message.reply_text(
-        "⚡ **StudyBee Pro Uploader v3.0 (Pipeline + 3x Auto-Retry)**\n\n"
+        "⚡ **StudyBee Pro Uploader v3.1 (RWA + Vidyagram + Next Toppers)**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Global Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched Batches:** `{len(db.data['watched'])}` (Every `{s['watch_hours']}h`)\n"
         f"⚠️ **Failed Pending:** `{len(db.data['failed'])}`\n\n"
         "**Commands:**\n"
-        "• `/search <naam>` — RWA + Vidyagram dono me batch dhoondho\n"
-        "• `/search vg aditya` ya `/search rwa ssc` — Specific search\n"
-        "• `/testvg` — Vidyagram full chain test\n"
+        "• `/search <naam>` — Sabhi active platforms me batch dhoondho\n"
+        "• `/search nt abhay` | `/search vg aditya` | `/search rwa ssc`\n"
+        "• `/testnt` | `/testvg` — Platform chain test\n"
         "• `/setchat <id>` / `/resetchat` — Upload chat set karo\n"
         "• `/mode all|video|pdf` — Media filter\n"
         "• `/setfooter <text|off>` — Caption footer\n"
@@ -1208,7 +1203,7 @@ async def cmd_search(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text(
-            "Use:\n• `/search aditya` (RWA + Vidyagram dono)\n• `/search vg railway`\n• `/search rwa ssc`"
+            "Use:\n• `/search abhay` (Sabhi platforms)\n• `/search nt nirbhay`\n• `/search vg railway`\n• `/search rwa ssc`"
         )
         return
 
@@ -1216,8 +1211,9 @@ async def cmd_search(_, message: Message):
     tokens = raw_q.split(maxsplit=1)
     prefix = tokens[0].lower() if len(tokens) == 2 else ""
 
-    if prefix in ("rwa", "vidyagram", "vg"):
-        target_platforms = ["vidyagram" if prefix == "vg" else prefix]
+    if prefix in ("rwa", "vidyagram", "vg", "nt", "nexttoppers"):
+        mapped = "vidyagram" if prefix == "vg" else ("nt" if prefix == "nexttoppers" else prefix)
+        target_platforms = [mapped]
         q = tokens[1].strip().lower()
     else:
         target_platforms = [k for k, v in PLATFORMS.items() if v["active"]]
@@ -1231,8 +1227,8 @@ async def cmd_search(_, message: Message):
         items = await ensure_batches(pf)
         matches = [b for b in items if q in (b.get("title") or "").lower()]
         total_found += len(matches)
-        limit = 15 if len(target_platforms) == 1 else 8
-        tag = "VG" if pf == "vidyagram" else pf.upper()
+        limit = 15 if len(target_platforms) == 1 else 6
+        tag = platform_tag(pf)
         for b in matches[:limit]:
             bid = b.get("id", "")
             btitle = (b.get("title") or f"Batch {bid}")[:48]
@@ -1253,6 +1249,39 @@ async def cmd_search(_, message: Message):
         f"🔍 **`{q}` ke {total_found} results (top {len(rows)}):**",
         reply_markup=InlineKeyboardMarkup(rows),
     )
+
+
+@app.on_message(filters.command("testnt") & owner_only())
+async def cmd_testnt(_, message: Message):
+    msg = await message.reply_text("🧪 Testing Next Toppers full chain...")
+    nt = get_client("nt")
+    out = []
+    try:
+        batches = await nt.get_batches()
+        out.append(f"Batches: {len(batches)}")
+        for b in batches[:5]:
+            subjs = await nt.get_subjects(b["id"])
+            if subjs:
+                out.append(f"Active Batch: {b}")
+                out.append(f"Subjects ({len(subjs)}): {subjs[:3]}")
+                chaps = await nt.get_chapters(b["id"], subjs[0]["id"])
+                out.append(f"Chapters ({len(chaps)}): {chaps[:3]}")
+                if chaps:
+                    lessons = await nt.get_lessons(b["id"], subjs[0]["id"], chaps[0]["id"])
+                    out.append(f"Lessons ({len(lessons)}): {lessons[:2]}")
+                    if lessons:
+                        play = await nt.get_lesson_play(
+                            b["id"], lessons[0]["id"], subject_id=subjs[0]["id"], chapter_id=chaps[0]["id"]
+                        )
+                        out.append(f"Play Result:\n{json.dumps(play, ensure_ascii=False, indent=2)}")
+                break
+    except Exception as e:
+        out.append(f"Error: {e}")
+
+    buf = io.BytesIO("\n\n".join(out).encode("utf-8"))
+    buf.name = "nt_test.txt"
+    await msg.delete()
+    await message.reply_document(buf, caption="Next Toppers full test report")
 
 
 @app.on_message(filters.command("testvg") & owner_only())
@@ -1706,7 +1735,7 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
         await ensure_batches(platform)
         batch_title = (batches_by_id.get(platform, {}).get(course_id) or {}).get("title", f"Batch {course_id}")
         dest_chat = db.get_batch_chat(platform, course_id)
-        tag = "VG" if platform == "vidyagram" else platform.upper()
+        tag = platform_tag(platform)
 
         if act == "qb":
             pos = await enqueue_job(
@@ -1781,7 +1810,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("StudyBee Pro Bot v3.0 Pipeline Started!")
+    print("StudyBee Pro Bot v3.1 (RWA + Vidyagram + NextToppers) Started!")
     await idle()
     worker.cancel()
     watcher.cancel()
