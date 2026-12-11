@@ -1,4 +1,4 @@
-pyrofork
+pyrofork==2.3.43
 tgcrypto
-httpx
+httpx[http2]
 yt-dlp
