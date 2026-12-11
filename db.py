@@ -6,14 +6,18 @@ import time
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait
+from pyrogram.types import InputMediaDocument
 
 DEFAULT_STATE = {
     "settings": {
         "default_chat": 0,
         "mode": "all",
+        "quality": "480p",
+        "workers": 2,
         "footer": "",
         "global_topics": False,
         "watch_hours": 4,
+        "paused": False,
     },
     "done": {},
     "failed": [],
@@ -22,6 +26,11 @@ DEFAULT_STATE = {
     "indexes": {},
     "batch_chats": {},
     "batch_topics": {},
+    "stats": {
+        "total_videos": 0,
+        "total_pdfs": 0,
+        "total_bytes": 0,
+    },
 }
 
 
@@ -49,6 +58,18 @@ class TelegramDB:
         if lid not in arr:
             arr.append(lid)
             self._unsaved_count += 1
+
+    def reset_batch_progress(self, platform: str, course_id: str, chat_id: int) -> int:
+        key = self.done_key(platform, course_id, chat_id)
+        removed = len(self.data["done"].pop(key, []))
+        self._unsaved_count += 1
+        return removed
+
+    def add_stat(self, videos: int = 0, pdfs: int = 0, size_bytes: int = 0):
+        st = self.data.setdefault("stats", {"total_videos": 0, "total_pdfs": 0, "total_bytes": 0})
+        st["total_videos"] = int(st.get("total_videos", 0)) + videos
+        st["total_pdfs"] = int(st.get("total_pdfs", 0)) + pdfs
+        st["total_bytes"] = int(st.get("total_bytes", 0)) + size_bytes
 
     def add_failed(self, item: dict):
         for existing in self.data["failed"]:
@@ -130,6 +151,8 @@ class TelegramDB:
                         loaded["settings"].setdefault(sk, sv)
                     if not loaded["settings"].get("default_chat"):
                         loaded["settings"]["default_chat"] = self.owner_id
+                    if not loaded["settings"].get("quality"):
+                        loaded["settings"]["quality"] = "480p"
                     self.data = loaded
                     self.state_msg_id = target_msg.id
                     print(f"[DB] Loaded state from message {target_msg.id}")
@@ -141,9 +164,8 @@ class TelegramDB:
             return
         now = time.time()
         if not force:
-            if self._unsaved_count < 10 and (now - self._last_save_ts) < 45.0:
+            if self._unsaved_count < 8 and (now - self._last_save_ts) < 35.0:
                 return
-
         if self._unsaved_count == 0 and not force:
             return
 
@@ -153,21 +175,23 @@ class TelegramDB:
 
         try:
             if self.state_msg_id:
-                from pyrogram.types import InputMediaDocument
-
                 await client.edit_message_media(
                     chat_id=self.db_channel_id,
                     message_id=self.state_msg_id,
                     media=InputMediaDocument(
                         buf,
-                        caption=f"StudyBee DB Sync | Done Batches: {len(self.data['done'])} | Failed: {len(self.data['failed'])}",
+                        caption=(
+                            f"StudyBee Turbo v4.0 DB | Batches: {len(self.data['done'])} "
+                            f"| Videos: {self.data.get('stats', {}).get('total_videos', 0)} "
+                            f"| Failed: {len(self.data['failed'])}"
+                        ),
                     ),
                 )
             else:
                 sent = await client.send_document(
                     chat_id=self.db_channel_id,
                     document=buf,
-                    caption="StudyBee DB Sync",
+                    caption="StudyBee Turbo v4.0 DB Sync",
                 )
                 self.state_msg_id = sent.id
                 try:
