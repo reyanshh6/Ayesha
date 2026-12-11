@@ -41,7 +41,7 @@ class VidyagramClient:
                 },
                 timeout=30.0,
                 follow_redirects=True,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=25, max_keepalive_connections=12),
             )
         return self._client
 
@@ -350,12 +350,14 @@ class VidyagramClient:
                     yt_id = extract_youtube_id(stream_url)
                     if yt_id:
                         video_obj = {"provider": "youtube", "youtubeId": yt_id}
-                    elif ".m3u8" in stream_url.lower():
+                    else:
                         encoded_m3u8 = urllib.parse.quote(stream_url, safe="")
                         proxied_url = f"{BASE_URL}/hlsproxy.php?url={encoded_m3u8}"
-                        video_obj = {"provider": "url", "url": proxied_url}
-                    else:
-                        video_obj = {"provider": "url", "url": stream_url}
+                        video_obj = {
+                            "provider": "url",
+                            "url": stream_url,
+                            "proxy_url": proxied_url,
+                        }
 
         pdfs = []
         for cp in ctx.get("class_pdfs") or []:
