@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import re
@@ -67,7 +68,7 @@ class PhysicsWallahClient:
                 },
                 timeout=30.0,
                 follow_redirects=True,
-                limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+                limits=httpx.Limits(max_connections=35, max_keepalive_connections=15),
             )
         return self._client
 
@@ -86,63 +87,10 @@ class PhysicsWallahClient:
         except Exception:
             return {"_error": "Invalid JSON", "_raw": resp.text[:300]}
 
-    async def get_batches(self) -> list[dict]:
-        """
-        Fetches batches from /api/batches. Uses a high limit and merges common
-        search queries so 20k+ PW batches can be searched cleanly.
-        """
-        result = []
-        seen = set()
-
-        async def fetch_batch_page(params: dict):
-            try:
-                resp = await self._get_client().get("/api/batches", params=params)
-                if resp.status_code != 200:
-                    return
-                data = shield_decode(resp.json())
-            except Exception:
-                return
-
-            items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-            if not isinstance(items, list):
-                return
-
-            for b in items:
-                if not isinstance(b, dict):
-                    continue
-                bid = str(b.get("_id") or b.get("id") or "").strip()
-                if not bid or bid in seen:
-                    continue
-                seen.add(bid)
-                name = (b.get("name") or b.get("title") or f"Batch {bid}").strip()
-                exam = (b.get("exam") or "").strip()
-                label = f"{name} [{exam}]" if (exam and exam.lower() not in name.lower()) else name
-                result.append(
-                    {
-                        "id": bid,
-                        "title": label,
-                        "thumbnail": b.get("previewImage") or b.get("photo") or "",
-                    }
-                )
-
-        await fetch_batch_page({"limit": "500"})
-        return result
-
-    async def search_batches(self, query: str) -> list[dict]:
-        """Direct server-side search across all 20,702 PW batches."""
-        try:
-            resp = await self._get_client().get(
-                "/api/batches", params={"limit": "50", "search": query}
-            )
-            if resp.status_code != 200:
-                return []
-            data = shield_decode(resp.json())
-        except Exception:
-            return []
-
-        items = data.get("items") if isinstance(data, dict) else []
-        out = []
-        seen = set()
+    def _parse_batch_list(self, data, seen: set[str], out: list[dict]):
+        items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(items, list):
+            return
         for b in items:
             if not isinstance(b, dict):
                 continue
@@ -153,7 +101,89 @@ class PhysicsWallahClient:
             name = (b.get("name") or b.get("title") or f"Batch {bid}").strip()
             exam = (b.get("exam") or "").strip()
             label = f"{name} [{exam}]" if (exam and exam.lower() not in name.lower()) else name
-            out.append({"id": bid, "title": label})
+            out.append(
+                {
+                    "id": bid,
+                    "title": label,
+                    "thumbnail": b.get("previewImage") or b.get("photo") or "",
+                }
+            )
+
+    async def get_batches(self) -> list[dict]:
+        """
+        Fetches across 35+ popular PW batch prefixes, exams, and years in parallel
+        so 1,000+ unique batches are available in browse mode (and /search pw <name>
+        searches the full 20,702 catalog live).
+        """
+        result: list[dict] = []
+        seen: set[str] = set()
+        sem = asyncio.Semaphore(10)
+
+        queries = [
+            "",
+            "2027",
+            "2026",
+            "2025",
+            "lakshya",
+            "arjuna",
+            "yakeen",
+            "prayas",
+            "udaan",
+            "neev",
+            "parakram",
+            "manzil",
+            "victory",
+            "warrior",
+            "sankalp",
+            "aarambh",
+            "vishwas",
+            "ummeed",
+            "fastrack",
+            "crash",
+            "jee",
+            "neet",
+            "class 12",
+            "class 11",
+            "class 10",
+            "class 9",
+            "ssc",
+            "upsc",
+            "gate",
+            "nda",
+            "cuet",
+            "banking",
+            "railway",
+            "foundation",
+            "dropper",
+        ]
+
+        async def fetch_one(q: str):
+            async with sem:
+                params = {"limit": "60"}
+                if q:
+                    params["search"] = q
+                try:
+                    resp = await self._get_client().get("/api/batches", params=params)
+                    if resp.status_code == 200:
+                        self._parse_batch_list(shield_decode(resp.json()), seen, result)
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(fetch_one(q) for q in queries))
+        return result
+
+    async def search_batches(self, query: str) -> list[dict]:
+        """Direct server-side search across all 20,702 PW batches."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        try:
+            resp = await self._get_client().get(
+                "/api/batches", params={"limit": "60", "search": query}
+            )
+            if resp.status_code == 200:
+                self._parse_batch_list(shield_decode(resp.json()), seen, out)
+        except Exception:
+            pass
         return out
 
     async def get_subjects(self, course_id: str) -> list[dict]:
@@ -267,7 +297,6 @@ class PhysicsWallahClient:
         lessons: list[dict] = []
         seen_ids: set[str] = set()
 
-        # 1) Main Lectures + DPP Videos
         for ctype, tag_prefix in (("LECTURES", ""), ("DPP_VIDEOS", "[DPP Video] ")):
             skip = 0
             limit = 50
@@ -333,7 +362,6 @@ class PhysicsWallahClient:
                     break
                 skip += limit
 
-        # 2) Class Notes & DPP PDFs
         for ctype, tag_prefix in (("NOTES", "[Notes] "), ("DPP_PDF", "[DPP] ")):
             skip = 0
             limit = 50
@@ -433,7 +461,6 @@ class PhysicsWallahClient:
 
         stream_path = ""
 
-        # Primary: Plain query-param stream resolver (/api/stream-url)
         try:
             r1 = await self._get_client().get(
                 "/api/stream-url",
@@ -458,7 +485,6 @@ class PhysicsWallahClient:
         except Exception:
             pass
 
-        # Fallback: Shielded stream resolver (/api/r)
         if not stream_path:
             d2 = await self._get_shield_json(
                 "/api/r",
@@ -498,7 +524,6 @@ class PhysicsWallahClient:
         if yt_id:
             video_obj = {"provider": "youtube", "youtubeId": yt_id}
         else:
-            # Convert /s/m/....m3u8 into plaintext bot-friendly /api/download-lecture URL
             enc_stream = urllib.parse.quote(stream_path, safe="")
             enc_title = urllib.parse.quote(title[:80], safe="")
             plaintext_m3u8 = (
