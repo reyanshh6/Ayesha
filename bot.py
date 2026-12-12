@@ -1366,8 +1366,15 @@ async def cmd_search(_, message: Message):
     total_found = 0
 
     for pf in target_platforms:
-        items = await ensure_batches(pf)
-        matches = [b for b in items if q in (b.get("title") or "").lower()]
+        api_obj = get_client(pf)
+        if hasattr(api_obj, "search_batches"):
+            matches = await api_obj.search_batches(q)
+            for b in matches:
+                if b.get("id"):
+                    batches_by_id.setdefault(pf, {})[str(b["id"])] = b
+        else:
+            items = await ensure_batches(pf)
+            matches = [b for b in items if q in (b.get("title") or "").lower()]
         total_found += len(matches)
         limit = 15 if len(target_platforms) == 1 else 6
         tag = platform_tag(pf)
