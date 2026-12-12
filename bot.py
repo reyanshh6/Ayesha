@@ -40,6 +40,7 @@ job_queue: asyncio.Queue = asyncio.Queue()
 queued_jobs_view: list[dict] = []
 current_job_info: dict | None = None
 stop_current_event = asyncio.Event()
+yield_auto_event = asyncio.Event()
 
 batches_cache: dict[str, list[dict]] = {}
 batches_by_id: dict[str, dict[str, dict]] = {}
@@ -65,7 +66,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"StudyBee Turbo v4.0 (480p Fast Engine) Running!")
+        self.wfile.write(b"StudyBee Turbo v4.1 (480p Fast Engine) Running!")
 
     def log_message(self, format, *args):
         return
@@ -114,6 +115,10 @@ def platform_tag(platform: str) -> str:
     if platform == "nt":
         return "NT"
     return platform.upper()
+
+
+def is_abort_requested() -> bool:
+    return stop_current_event.is_set() or yield_auto_event.is_set()
 
 
 async def safe_call(fn, *args, **kwargs):
@@ -573,7 +578,7 @@ async def prepare_lesson_bundle(
     last_reason = "Unknown error"
 
     for attempt in range(1, 4):
-        if stop_current_event.is_set():
+        if is_abort_requested():
             shutil.rmtree(job_dir, ignore_errors=True)
             return {"status": "stopped"}
 
@@ -686,7 +691,7 @@ async def prepare_lesson_bundle(
             }
 
         shutil.rmtree(job_dir, ignore_errors=True)
-        if attempt < 3 and not stop_current_event.is_set():
+        if attempt < 3 and not is_abort_requested():
             await asyncio.sleep(3 * attempt)
 
     shutil.rmtree(job_dir, ignore_errors=True)
@@ -759,17 +764,17 @@ async def process_chapter(
     async def worker_task(pos: int, idx: int, lesson: dict):
         bundle = {"status": "stopped"}
         try:
-            while db.data["settings"].get("paused") and not stop_current_event.is_set():
+            while db.data["settings"].get("paused") and not is_abort_requested():
                 await asyncio.sleep(2)
 
             async with dl_sem:
-                if not stop_current_event.is_set():
+                if not is_abort_requested():
                     now = time.time()
                     if now - stats["last_ui"] > 4.5:
                         stats["last_ui"] = now
                         await safe_edit(
                             status_msg,
-                            f"⚡ **Turbo v4.0 ({worker_count}x Parallel | {quality.upper()})**\n"
+                            f"⚡ **Turbo v4.1 ({worker_count}x Parallel | {quality.upper()})**\n"
                             f"📂 {chapter_title[:42]}\n"
                             f"📥 Downloading `{idx}/{total}` | ✅ Uploaded: `{stats['uploaded']}`\n"
                             f"⏸ `/pause` | 🛑 `/stop`",
@@ -780,10 +785,13 @@ async def process_chapter(
 
             await turn_events[pos].wait()
 
-            while db.data["settings"].get("paused") and not stop_current_event.is_set():
+            while db.data["settings"].get("paused") and not is_abort_requested():
                 await asyncio.sleep(2)
 
-            if stop_current_event.is_set() or bundle.get("status") in ("stopped", "filtered"):
+            if stop_current_event.is_set():
+                return
+
+            if bundle.get("status") in ("stopped", "filtered"):
                 return
 
             lesson_id = str(lesson.get("id", ""))
@@ -907,7 +915,7 @@ async def process_subject(
         sub_subjects = await api.get_subjects(subject_id)
         count = 0
         for sub in sub_subjects:
-            if stop_current_event.is_set():
+            if is_abort_requested():
                 break
             count += await process_subject(
                 client,
@@ -925,7 +933,7 @@ async def process_subject(
 
     count = 0
     for ch in chapters:
-        if stop_current_event.is_set():
+        if is_abort_requested():
             break
         count += await process_chapter(
             client,
@@ -946,7 +954,18 @@ async def process_subject(
 
 
 async def enqueue_job(job: dict) -> int:
-    queued_jobs_view.append(job)
+    """
+    Manual user jobs never get interrupted by Auto-Watch.
+    If an Auto-Watch job is currently running, it yields politely after finishing
+    the active lecture so the manual job runs immediately without losing progress.
+    """
+    is_auto = bool(job.get("is_auto"))
+    if not is_auto:
+        queued_jobs_view.insert(0, job)
+        if current_job_info and current_job_info.get("is_auto"):
+            yield_auto_event.set()
+    else:
+        queued_jobs_view.append(job)
     await job_queue.put(job)
     return len(queued_jobs_view)
 
@@ -954,15 +973,36 @@ async def enqueue_job(job: dict) -> int:
 async def queue_worker(client: Client):
     global current_job_info
     while True:
-        job = await job_queue.get()
-        if job in queued_jobs_view:
-            queued_jobs_view.remove(job)
+        # Prioritize manual jobs over auto-watch jobs if multiple are queued
+        if queued_jobs_view and any(not j.get("is_auto") for j in queued_jobs_view):
+            manual_idx = next(i for i, j in enumerate(queued_jobs_view) if not j.get("is_auto"))
+            target_job = queued_jobs_view.pop(manual_idx)
+            # Drain and re-queue to preserve exact priority order
+            drained = []
+            while not job_queue.empty():
+                try:
+                    item = job_queue.get_nowait()
+                    job_queue.task_done()
+                    if item is not target_job:
+                        drained.append(item)
+                except Exception:
+                    break
+            for item in drained:
+                await job_queue.put(item)
+            job = target_job
+        else:
+            job = await job_queue.get()
+            if job in queued_jobs_view:
+                queued_jobs_view.remove(job)
+            job_queue.task_done()
+
         current_job_info = job
         stop_current_event.clear()
+        yield_auto_event.clear()
 
         status_msg: Message | None = None
         notify_chat = job.get("notify_chat", OWNER_ID)
-        is_auto = job.get("is_auto", False)
+        is_auto = bool(job.get("is_auto", False))
         job_failures: list[str] = []
         t_start = time.time()
 
@@ -973,7 +1013,7 @@ async def queue_worker(client: Client):
                 status_msg = await safe_call(
                     client.send_message,
                     notify_chat,
-                    f"🚀 **Turbo v4.0 Started:** {job['label']}\n"
+                    f"🚀 **Turbo v4.1 Started:** {job['label']}\n"
                     f"🎯 Target: `{job.get('chat_id', '')}` | 🎞 `{q_now}` | ⚙️ `{w_now}x`",
                 )
 
@@ -986,7 +1026,7 @@ async def queue_worker(client: Client):
                 mode = db.data["settings"].get("mode", "all")
 
                 for i, fitem in enumerate(failed_list, start=1):
-                    if stop_current_event.is_set():
+                    if is_abort_requested():
                         break
                     api = get_client(fitem["platform"])
                     if not api:
@@ -1080,7 +1120,7 @@ async def queue_worker(client: Client):
                 if jtype == "batch":
                     subjects = await api.get_subjects(course_id)
                     for subj in subjects:
-                        if stop_current_event.is_set():
+                        if is_abort_requested():
                             break
                         uploaded += await process_subject(
                             client,
@@ -1128,7 +1168,11 @@ async def queue_worker(client: Client):
             await db.save(client, force=True)
             elapsed_min = (time.time() - t_start) / 60.0
 
-            if stop_current_event.is_set():
+            if is_auto and yield_auto_event.is_set() and not stop_current_event.is_set():
+                # Re-queue yielded auto-watch job behind the manual job
+                queued_jobs_view.append(job)
+                await job_queue.put(job)
+            elif stop_current_event.is_set():
                 await safe_edit(
                     status_msg, f"🛑 **Stopped:** {job['label']}\n✅ Uploaded: `{uploaded}`"
                 )
@@ -1164,14 +1208,25 @@ async def queue_worker(client: Client):
                 await safe_call(client.send_message, OWNER_ID, err_text)
         finally:
             current_job_info = None
-            job_queue.task_done()
+            yield_auto_event.clear()
 
 
 async def trigger_auto_watch_scan(is_manual: bool = False) -> int:
+    # Never trigger background auto-watch while a manual extraction or queue is active
+    if not is_manual and (current_job_info is not None or bool(queued_jobs_view)):
+        return 0
+
+    existing_auto_keys = {
+        f"{j.get('platform')}:{j.get('course_id')}"
+        for j in queued_jobs_view
+        if j.get("is_auto")
+    }
     count = 0
     for _, info in list(db.data["watched"].items()):
         platform = info["platform"]
         course_id = info["course_id"]
+        if f"{platform}:{course_id}" in existing_auto_keys:
+            continue
         dest_chat = db.get_batch_chat(platform, course_id)
         await enqueue_job(
             {
@@ -1190,10 +1245,10 @@ async def trigger_auto_watch_scan(is_manual: bool = False) -> int:
 
 
 async def auto_watch_loop():
-    await asyncio.sleep(60)
+    await asyncio.sleep(180)
     while True:
         hours = max(1, int(db.data["settings"].get("watch_hours", 4)))
-        if db.data["watched"]:
+        if db.data["watched"] and current_job_info is None and not queued_jobs_view:
             await trigger_auto_watch_scan(is_manual=False)
         await asyncio.sleep(hours * 3600)
 
@@ -1255,14 +1310,14 @@ async def cmd_start(_, message: Message):
     s = db.data["settings"]
     st = db.data.get("stats", {})
     await message.reply_text(
-        "⚡ **StudyBee Turbo v4.0 (480p Fast Engine)**\n\n"
+        "⚡ **StudyBee Turbo v4.1 (480p Fast Engine)**\n\n"
         f"🎯 **Default Chat:** `{s['default_chat']}`\n"
         f"🎞 **Quality:** `{s.get('quality', '480p').upper()}` | ⚙️ **Workers:** `{s.get('workers', 2)}x`\n"
         f"🎬 **Mode:** `{s['mode'].upper()}` | 📂 **Topics:** `{'ON' if s['global_topics'] else 'OFF'}`\n"
         f"👀 **Watched:** `{len(db.data['watched'])}` | ⚠️ **Failed:** `{len(db.data['failed'])}`\n"
         f"📊 **Uploaded:** `{st.get('total_videos', 0)}` Videos, `{st.get('total_pdfs', 0)}` PDFs\n\n"
         "**Commands:**\n"
-        "• `/search <naam>` | `/search vg|nt|rwa <naam>`\n"
+        "• `/search <naam>` | `/search pw|vg|nt|rwa <naam>`\n"
         "• `/quality 360p|480p|720p|1080p|best` (Default: 480p)\n"
         "• `/workers 1|2|3|4` — Parallel speed\n"
         "• `/setchat <id>` / `/resetchat` — Upload target\n"
@@ -1319,7 +1374,7 @@ async def cmd_resume(client: Client, message: Message):
 async def cmd_stats(_, message: Message):
     st = db.data.get("stats", {})
     await message.reply_text(
-        "📊 **StudyBee Turbo v4.0 Stats**\n\n"
+        "📊 **StudyBee Turbo v4.1 Stats**\n\n"
         f"⏱ **Uptime:** `{fmt_uptime(time.time() - BOT_START_TS)}`\n"
         f"🎬 **Total Videos Uploaded:** `{st.get('total_videos', 0)}`\n"
         f"📄 **Total PDFs Uploaded:** `{st.get('total_pdfs', 0)}`\n"
@@ -1345,7 +1400,7 @@ async def cmd_search(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         await message.reply_text(
-            "Use:\n• `/search aditya` (Sabhi platforms)\n• `/search nt nirbhay`\n• `/search vg railway`\n• `/search rwa ssc`"
+            "Use:\n• `/search lakshya` (Sabhi platforms)\n• `/search pw arjuna`\n• `/search nt nirbhay`\n• `/search vg railway`\n• `/search rwa ssc`"
         )
         return
 
@@ -1353,8 +1408,12 @@ async def cmd_search(_, message: Message):
     tokens = raw_q.split(maxsplit=1)
     prefix = tokens[0].lower() if len(tokens) == 2 else ""
 
-    if prefix in ("rwa", "vidyagram", "vg", "nt", "nexttoppers"):
-        mapped = "vidyagram" if prefix == "vg" else ("nt" if prefix == "nexttoppers" else prefix)
+    if prefix in ("rwa", "vidyagram", "vg", "nt", "nexttoppers", "pw", "physicswallah"):
+        mapped = (
+            "vidyagram"
+            if prefix == "vg"
+            else ("nt" if prefix == "nexttoppers" else ("pw" if prefix == "physicswallah" else prefix))
+        )
         target_platforms = [mapped]
         q = tokens[1].strip().lower()
     else:
@@ -1664,9 +1723,10 @@ async def handle_callbacks(client: Client, cb: CallbackQuery):
             return
         await cb.answer("Batches load ho rahe hain...")
         items = await ensure_batches(platform, force=True)
+        extra = "\n💡 Tip: Poore 20,702 PW batches me dhoondhne ke liye `/search pw <naam>` bhejo." if platform == "pw" else ""
         await safe_edit(
             cb.message,
-            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**",
+            f"📚 **{info['name']} — {len(items)} Batches (Page 1):**{extra}",
             reply_markup=build_batches_kb(platform, items, 0),
         )
         return
@@ -1863,7 +1923,7 @@ async def main():
     await db.load(app)
     worker = asyncio.create_task(queue_worker(app))
     watcher = asyncio.create_task(auto_watch_loop())
-    print("⚡ StudyBee Turbo v4.0 (480p Fast Engine) Live!")
+    print("⚡ StudyBee Turbo v4.1 (480p Fast Engine) Live!")
     await idle()
     worker.cancel()
     watcher.cancel()
