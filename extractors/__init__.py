@@ -1,4 +1,5 @@
 from extractors.nt import NextToppersClient
+from extractors.pw import PhysicsWallahClient
 from extractors.rwa import RWAClient
 from extractors.vidyagram import VidyagramClient
 
@@ -18,7 +19,11 @@ PLATFORMS = {
         "active": True,
         "client": NextToppersClient(),
     },
-    "pw": {"name": "PhysicsWallah (Coming Soon)", "active": False, "client": None},
+    "pw": {
+        "name": "PhysicsWallah (Lakshya / Arjuna / Yakeen)",
+        "active": True,
+        "client": PhysicsWallahClient(),
+    },
     "sf": {"name": "StudyFarm (Coming Soon)", "active": False, "client": None},
     "cw": {"name": "CareerWill (Coming Soon)", "active": False, "client": None},
 }
