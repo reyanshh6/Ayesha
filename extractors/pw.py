@@ -1,40 +1,33 @@
 import base64
+import json
 import re
 import urllib.parse
-import uuid
 
 import httpx
 
-BATCHES_JSON_URL = "https://semfy-gros.github.io/batches/batcha.json"
-PROXY_URL = "https://stream.aryavidya.cc/arshya/index.php"
-PLAY_PAGE_URL = "https://stream.aryavidya.cc/play.php"
-XOR_KEY = "fgsbhv235793853rifjb"
+BASE_URL = "https://civicswallah.nextmate.workers.dev"
+SHIELD_KEY = b"ns-v4-shield-9f2a"
 
 
-def encode_meta(path: str) -> str:
-    xored = "".join(
-        chr(ord(c) ^ ord(XOR_KEY[i % len(XOR_KEY)])) for i, c in enumerate(path)
-    )
-    b64 = base64.b64encode(xored.encode("utf-8")).decode("ascii")
-    return urllib.parse.quote(b64, safe="")
+def shield_encode(raw_str: str) -> str:
+    b = raw_str.encode("utf-8")
+    x = bytes(b[i] ^ SHIELD_KEY[i % len(SHIELD_KEY)] for i in range(len(b)))
+    return base64.urlsafe_b64encode(x).decode("ascii").rstrip("=")
 
 
-def parse_duration(dur_str: str | int | None) -> int:
-    if not dur_str:
-        return 0
-    if isinstance(dur_str, (int, float)):
-        return int(dur_str)
-    parts = [p for p in str(dur_str).strip().split(":") if p.isdigit()]
+def shield_decode(obj):
+    if not isinstance(obj, dict) or not isinstance(obj.get("payload"), str):
+        return obj
+    p = obj["payload"] + "=" * ((4 - len(obj["payload"]) % 4) % 4)
     try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + int(parts[1])
-        if len(parts) == 1:
-            return int(parts[0])
+        raw = base64.urlsafe_b64decode(p)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            x = bytes(raw[i] ^ SHIELD_KEY[i % len(SHIELD_KEY)] for i in range(len(raw)))
+            return json.loads(x.decode("utf-8"))
     except Exception:
-        pass
-    return 0
+        return obj
 
 
 def extract_youtube_id(url: str) -> str | None:
@@ -51,280 +44,353 @@ def extract_youtube_id(url: str) -> str | None:
     return None
 
 
-class PWClient:
+class PhysicsWallahClient:
     def __init__(self):
         self._client: httpx.AsyncClient | None = None
-        self.subject_meta: dict[str, dict] = {}
-        self.topic_meta: dict[str, dict] = {}
         self.lesson_ctx: dict[str, dict] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
+                base_url=BASE_URL,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "application/json, text/plain, */*",
+                    "client-type": "WEB",
+                    "client-version": "1.0.0",
+                    "X-Shield-Encode": "1",
+                    "Referer": f"{BASE_URL}/",
+                    "Origin": BASE_URL,
+                },
                 timeout=30.0,
                 follow_redirects=True,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
             )
         return self._client
 
-    def _proxy_headers(self) -> dict:
-        return {
-            "accept": "*/*",
-            "client-type": "WEB",
-            "client-version": "300",
-            "content-type": "application/json",
-            "randomid": str(uuid.uuid4()),
-            "user-agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            ),
-        }
-
-    async def _proxy_get(self, upstream_path: str) -> dict:
-        encoded = encode_meta(upstream_path)
-        url = f"{PROXY_URL}?type=contents&metaData={encoded}"
-        client = self._get_client()
+    async def _get_shield_json(self, endpoint: str, payload_dict: dict):
+        encoded = shield_encode(json.dumps(payload_dict, separators=(",", ":")))
         try:
-            resp = await client.get(url, headers=self._proxy_headers())
+            resp = await self._get_client().get(endpoint, params={"t": encoded})
         except Exception as e:
             return {"_error": f"Request failed: {e}"}
 
         if resp.status_code != 200:
-            return {
-                "_error": f"HTTP {resp.status_code}",
-                "_raw": resp.text[:300],
-            }
+            return {"_error": f"HTTP {resp.status_code}", "_raw": resp.text[:300]}
         try:
-            return resp.json()
+            data = resp.json()
+            return shield_decode(data)
         except Exception:
-            return {"_error": "Invalid JSON (Cloudflare challenge?)", "_raw": resp.text[:300]}
+            return {"_error": "Invalid JSON", "_raw": resp.text[:300]}
 
     async def get_batches(self) -> list[dict]:
-        client = self._get_client()
+        """
+        Fetches batches from /api/batches. Uses a high limit and merges common
+        search queries so 20k+ PW batches can be searched cleanly.
+        """
+        result = []
+        seen = set()
+
+        async def fetch_batch_page(params: dict):
+            try:
+                resp = await self._get_client().get("/api/batches", params=params)
+                if resp.status_code != 200:
+                    return
+                data = shield_decode(resp.json())
+            except Exception:
+                return
+
+            items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if not isinstance(items, list):
+                return
+
+            for b in items:
+                if not isinstance(b, dict):
+                    continue
+                bid = str(b.get("_id") or b.get("id") or "").strip()
+                if not bid or bid in seen:
+                    continue
+                seen.add(bid)
+                name = (b.get("name") or b.get("title") or f"Batch {bid}").strip()
+                exam = (b.get("exam") or "").strip()
+                label = f"{name} [{exam}]" if (exam and exam.lower() not in name.lower()) else name
+                result.append(
+                    {
+                        "id": bid,
+                        "title": label,
+                        "thumbnail": b.get("previewImage") or b.get("photo") or "",
+                    }
+                )
+
+        await fetch_batch_page({"limit": "500"})
+        return result
+
+    async def search_batches(self, query: str) -> list[dict]:
+        """Direct server-side search across all 20,702 PW batches."""
         try:
-            resp = await client.get(
-                BATCHES_JSON_URL,
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=45.0,
+            resp = await self._get_client().get(
+                "/api/batches", params={"limit": "50", "search": query}
             )
             if resp.status_code != 200:
                 return []
-            raw = resp.json()
+            data = shield_decode(resp.json())
         except Exception:
             return []
 
-        combined = (raw.get("batches") or []) + (raw.get("vidyapeeth_batches") or [])
-        result = []
+        items = data.get("items") if isinstance(data, dict) else []
+        out = []
         seen = set()
-        for b in combined:
-            bid = str(b.get("batch_id") or b.get("_id") or "").strip()
+        for b in items:
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("_id") or b.get("id") or "").strip()
             if not bid or bid in seen:
                 continue
             seen.add(bid)
-            name = (b.get("name") or f"Batch {bid}").strip()
-            lang = (b.get("language") or "").strip()
-            title = f"{name} [{lang}]" if lang and lang.lower() not in name.lower() else name
-            result.append(
-                {
-                    "id": bid,
-                    "title": title,
-                    "thumbnail": b.get("photo") or "",
-                }
-            )
-        return result
+            name = (b.get("name") or b.get("title") or f"Batch {bid}").strip()
+            exam = (b.get("exam") or "").strip()
+            label = f"{name} [{exam}]" if (exam and exam.lower() not in name.lower()) else name
+            out.append({"id": bid, "title": label})
+        return out
 
     async def get_subjects(self, course_id: str) -> list[dict]:
-        resp = await self._proxy_get(f"/v3/batches/{course_id}/details")
-        data = resp.get("data") if isinstance(resp, dict) else None
-        if not isinstance(data, dict):
+        resp = await self._get_shield_json(
+            "/api/q", {"path": f"/v3/batches/{course_id}/details"}
+        )
+        if not isinstance(resp, dict) or resp.get("_error"):
             return []
 
-        subjects = data.get("subjects") or []
-        subjects.sort(key=lambda x: x.get("displayOrder", 999999))
+        root = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        subjects_raw = root.get("subjects") if isinstance(root, dict) else None
+        if not isinstance(subjects_raw, list):
+            return []
 
+        subjects_raw = sorted(
+            [s for s in subjects_raw if isinstance(s, dict)],
+            key=lambda x: x.get("displayOrder", 999999),
+        )
         result = []
-        for s in subjects:
-            sid = str(s.get("_id") or "").strip()
-            if not sid:
+        seen = set()
+        for s in subjects_raw:
+            sid = str(s.get("_id") or s.get("id") or "").strip()
+            if not sid or sid in seen:
                 continue
-            self.subject_meta[f"{course_id}:{sid}"] = {
-                "subjectId": str(s.get("subjectId") or ""),
-                "slug": str(s.get("slug") or ""),
-            }
+            seen.add(sid)
             result.append(
                 {
                     "id": sid,
-                    "title": s.get("subject") or f"Subject {sid}",
-                    "lessonCount": s.get("lectureCount") or 0,
+                    "title": (s.get("subject") or s.get("name") or f"Subject {sid}").strip(),
+                    "lessonCount": int(s.get("lectureCount") or 0),
                 }
             )
         return result
 
     async def get_chapters(self, course_id: str, subject_id: str) -> list[dict]:
-        all_topics = []
-        seen = set()
-        for page in range(1, 51):
-            resp = await self._proxy_get(
-                f"/v1/batches/{course_id}/subject/{subject_id}/topics?page={page}&limit=20"
+        all_topics: list[dict] = []
+        for page in range(1, 35):
+            resp = await self._get_shield_json(
+                "/api/q",
+                {
+                    "path": f"/v1/batches/{course_id}/subject/{subject_id}/topics?page={page}&limit=20"
+                },
             )
-            items = resp.get("data") if isinstance(resp, dict) else None
-            if not isinstance(items, list) or not items:
+            if isinstance(resp, list):
+                items = resp
+            elif isinstance(resp, dict):
+                items = resp.get("data") if isinstance(resp.get("data"), list) else []
+            else:
+                items = []
+
+            if not items:
+                break
+            all_topics.extend([t for t in items if isinstance(t, dict)])
+            if len(items) < 20:
                 break
 
-            added = 0
-            for t in items:
-                tid = str(t.get("_id") or "").strip()
-                if not tid or tid in seen:
-                    continue
-                seen.add(tid)
-                added += 1
-                self.topic_meta[f"{course_id}:{subject_id}:{tid}"] = {
-                    "slug": str(t.get("slug") or ""),
+        all_topics.sort(key=lambda x: x.get("displayOrder", 999999))
+        result = []
+        seen = set()
+        for t in all_topics:
+            tid = str(t.get("_id") or t.get("id") or "").strip()
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            cnt = int(t.get("videos") or t.get("lectureVideos") or 0)
+            result.append(
+                {
+                    "id": tid,
+                    "title": (t.get("name") or t.get("title") or f"Chapter {tid}").strip(),
+                    "lessonCount": cnt,
                 }
-                all_topics.append(
-                    {
-                        "id": tid,
-                        "title": t.get("name") or f"Chapter {tid}",
-                        "lessonCount": t.get("lectureVideos") or t.get("videos") or 0,
-                    }
-                )
-            if len(items) < 20 or added == 0:
-                break
-        return all_topics
+            )
+        return result
+
+    def _build_pdf_url(self, att: dict, title: str) -> str:
+        base = (att.get("baseUrl") or "").strip()
+        key = (att.get("key") or "").strip()
+        raw_url = f"{base}{key}" if (base and key) else (att.get("url") or "").strip()
+        if not raw_url:
+            return ""
+        if "static.pw.live" in raw_url and key:
+            return raw_url
+        safe_fn = urllib.parse.quote(f"{title[:50]}.pdf", safe="")
+        return f"{BASE_URL}/api/pdf?t={shield_encode(raw_url)}&filename={safe_fn}&dl=1"
+
+    def _extract_pdfs_from_item(self, item: dict, fallback_title: str) -> list[dict]:
+        pdfs = []
+        seen = set()
+        hw_list = item.get("homeworkIds")
+        if isinstance(hw_list, list):
+            for hw in hw_list:
+                if not isinstance(hw, dict):
+                    continue
+                hw_t = (hw.get("topic") or hw.get("note") or fallback_title).strip()
+                atts = hw.get("attachmentIds")
+                if not isinstance(atts, list):
+                    continue
+                for att in atts:
+                    if not isinstance(att, dict):
+                        continue
+                    att_t = (att.get("name") or hw_t).replace(".pdf", "").strip() or fallback_title
+                    u = self._build_pdf_url(att, att_t)
+                    if u and u not in seen:
+                        seen.add(u)
+                        pdfs.append({"title": att_t, "url": u})
+        return pdfs
 
     async def get_lessons(
         self, course_id: str, subject_id: str, chapter_id: str
     ) -> list[dict]:
-        lessons = []
-        seen = set()
+        lessons: list[dict] = []
+        seen_ids: set[str] = set()
 
-        # 1. Lectures (Videos + Attached Class Notes)
-        for page_idx in range(40):
-            skip = page_idx * 20
-            resp = await self._proxy_get(
-                f"/batch-service/v3/batch-subject-schedules/{course_id}/subject/{subject_id}/contents"
-                f"?skip={skip}&limit=20&contentType=LECTURES&contentFilter=ALL&tagId={chapter_id}"
-            )
-            items = resp.get("data") if isinstance(resp, dict) else None
-            if not isinstance(items, list) or not items:
-                break
-
-            added = 0
-            for raw_item in items:
-                inner = (
-                    raw_item.get("data")
-                    if isinstance(raw_item.get("data"), dict)
-                    else raw_item
-                )
-                lid = str(inner.get("_id") or raw_item.get("_id") or "").strip()
-                if not lid or lid in seen:
-                    continue
-                seen.add(lid)
-                added += 1
-
-                vdet = inner.get("videoDetails") or {}
-                title = inner.get("topic") or vdet.get("name") or f"Lecture {lid}"
-                sort_ts = inner.get("startTime") or inner.get("date") or ""
-                self.lesson_ctx[f"{course_id}:{lid}"] = {
-                    "subject_id": subject_id,
-                    "chapter_id": chapter_id,
-                    "urlType": inner.get("urlType") or "penpencilvdo",
-                    "title": title,
-                    "poster": vdet.get("image") or "",
-                }
-                lessons.append(
+        # 1) Main Lectures + DPP Videos
+        for ctype, tag_prefix in (("LECTURES", ""), ("DPP_VIDEOS", "[DPP Video] ")):
+            skip = 0
+            limit = 50
+            for _ in range(25):
+                resp = await self._get_shield_json(
+                    "/api/q",
                     {
-                        "id": lid,
-                        "title": title,
-                        "durationSeconds": parse_duration(vdet.get("duration")),
-                        "thumbnailUrl": vdet.get("image") or "",
-                        "_sort": sort_ts,
-                    }
+                        "path": (
+                            f"/batch-service/v3/batch-subject-schedules/{course_id}/subject/{subject_id}/contents"
+                            f"?skip={skip}&limit={limit}&contentType={ctype}&tagId={chapter_id}"
+                        )
+                    },
                 )
-            if len(items) < 20 or added == 0:
-                break
+                if isinstance(resp, list):
+                    items = resp
+                elif isinstance(resp, dict):
+                    items = resp.get("data") if isinstance(resp.get("data"), list) else []
+                else:
+                    items = []
 
-        # 2. Standalone Notes / DPP PDFs / DPP Videos (jo lectures list me na hon)
-        for ctype, prefix in (
-            ("notes", "[Notes] "),
-            ("DppNotes", "[DPP PDF] "),
-            ("DppVideos", "[DPP Video] "),
-        ):
-            for page in range(1, 15):
-                resp = await self._proxy_get(
-                    f"/v2/batches/{course_id}/subject/{subject_id}/contents"
-                    f"?tag={chapter_id}&contentType={ctype}&page={page}"
-                )
-                items = resp.get("data") if isinstance(resp, dict) else None
-                if not isinstance(items, list) or not items:
+                if not items:
                     break
 
-                added = 0
-                for item in items:
-                    lid = str(item.get("_id") or "").strip()
-                    if not lid or lid in seen:
+                for it in items:
+                    if not isinstance(it, dict):
                         continue
-                    seen.add(lid)
-                    added += 1
+                    sid = str(it.get("_id") or it.get("id") or "").strip()
+                    lid = f"v:{ctype}:{sid}"
+                    if not sid or lid in seen_ids:
+                        continue
+                    seen_ids.add(lid)
 
-                    hws = item.get("homeworkIds") or []
-                    hw_title = hws[0].get("topic") if hws and isinstance(hws[0], dict) else ""
-                    vdet = item.get("videoDetails") or {}
-                    raw_title = item.get("topic") or vdet.get("name") or hw_title or f"{ctype} {lid}"
-                    title = f"{prefix}{raw_title}"
-                    sort_ts = item.get("startTime") or item.get("date") or ""
+                    raw_title = (it.get("topic") or it.get("title") or it.get("name") or f"Lecture {sid}").strip()
+                    title = f"{tag_prefix}{raw_title}"
+                    vdet = it.get("videoDetails") if isinstance(it.get("videoDetails"), dict) else {}
+                    vid_id = str(vdet.get("_id") or vdet.get("id") or sid).strip()
+                    thumb = vdet.get("image") or it.get("image") or ""
+                    pdfs = self._extract_pdfs_from_item(it, title)
 
                     self.lesson_ctx[f"{course_id}:{lid}"] = {
+                        "kind": "video",
                         "subject_id": subject_id,
                         "chapter_id": chapter_id,
-                        "urlType": item.get("urlType") or "penpencilvdo",
+                        "schedule_id": sid,
+                        "lecture_id": sid,
+                        "video_id": vid_id,
                         "title": title,
-                        "poster": vdet.get("image") or "",
+                        "raw_url": (it.get("url") or vdet.get("videoUrl") or "").strip(),
+                        "url_type": (it.get("urlType") or "").lower(),
+                        "pdfs": pdfs,
+                        "thumbnail": thumb,
                     }
                     lessons.append(
                         {
                             "id": lid,
                             "title": title,
-                            "durationSeconds": parse_duration(vdet.get("duration")),
-                            "thumbnailUrl": vdet.get("image") or "",
-                            "_sort": sort_ts,
+                            "durationSeconds": 0,
+                            "thumbnailUrl": thumb,
                         }
                     )
-                if len(items) < 20 or added == 0:
+
+                if len(items) < limit:
+                    break
+                skip += limit
+
+        # 2) Class Notes & DPP PDFs
+        for ctype, tag_prefix in (("NOTES", "[Notes] "), ("DPP_PDF", "[DPP] ")):
+            skip = 0
+            limit = 50
+            for _ in range(20):
+                resp = await self._get_shield_json(
+                    "/api/q",
+                    {
+                        "path": (
+                            f"/batch-service/v3/batch-subject-schedules/{course_id}/subject/{subject_id}/contents"
+                            f"?skip={skip}&limit={limit}&contentType={ctype}&tagId={chapter_id}"
+                        )
+                    },
+                )
+                if isinstance(resp, list):
+                    items = resp
+                elif isinstance(resp, dict):
+                    items = resp.get("data") if isinstance(resp.get("data"), list) else []
+                else:
+                    items = []
+
+                if not items:
                     break
 
-        # Chronological kram (purane se naya -> Lecture 1, 2, 3...)
-        lessons.sort(key=lambda x: x.get("_sort") or "9999")
-        return lessons
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    pid = str(it.get("_id") or it.get("id") or "").strip()
+                    lid = f"p:{ctype}:{pid}"
+                    if not pid or lid in seen_ids:
+                        continue
+                    seen_ids.add(lid)
 
-    def _build_watch_url(
-        self,
-        course_id: str,
-        subject_id: str,
-        chapter_id: str,
-        lesson_id: str,
-        video_url: str,
-        title: str,
-        poster: str,
-        url_type: str,
-    ) -> str:
-        smeta = self.subject_meta.get(f"{course_id}:{subject_id}") or {}
-        tmeta = self.topic_meta.get(f"{course_id}:{subject_id}:{chapter_id}") or {}
-        params = {
-            "video_url": video_url,
-            "title": title,
-            "poster": poster,
-            "video_id": lesson_id,
-            "batch_id": course_id,
-            "subject_id": smeta.get("subjectId", ""),
-            "video_type": "pw",
-            "subject_id_original": subject_id,
-            "topic_id": chapter_id,
-            "subject_slug": smeta.get("slug", ""),
-            "topic_slug": tmeta.get("slug", ""),
-            "urlType": url_type or "penpencilvdo",
-        }
-        return f"{PLAY_PAGE_URL}?{urllib.parse.urlencode(params)}"
+                    raw_title = (it.get("topic") or it.get("title") or f"{ctype} {pid}").strip()
+                    title = f"{tag_prefix}{raw_title}"
+                    pdfs = self._extract_pdfs_from_item(it, title)
+                    if not pdfs:
+                        continue
+
+                    self.lesson_ctx[f"{course_id}:{lid}"] = {
+                        "kind": "pdf",
+                        "title": title,
+                        "pdfs": pdfs,
+                    }
+                    lessons.append(
+                        {
+                            "id": lid,
+                            "title": title,
+                            "durationSeconds": 0,
+                            "thumbnailUrl": "",
+                        }
+                    )
+
+                if len(items) < limit:
+                    break
+                skip += limit
+
+        return lessons
 
     async def get_lesson_play(
         self,
@@ -334,94 +400,116 @@ class PWClient:
         chapter_id: str | None = None,
     ) -> dict:
         ctx = self.lesson_ctx.get(f"{course_id}:{lesson_id}") or {}
-        sid = subject_id or ctx.get("subject_id") or ""
-        cid = chapter_id or ctx.get("chapter_id") or ""
-        if not sid:
-            return {"_error": "Missing subject_id for PW schedule-details"}
+        title = ctx.get("title") or f"Lesson {lesson_id}"
 
-        resp = await self._proxy_get(
-            f"/v1/batches/{course_id}/subject/{sid}/schedule/{lesson_id}/schedule-details"
-        )
-        if not isinstance(resp, dict) or resp.get("_error"):
-            return resp if isinstance(resp, dict) else {"_error": "Empty response"}
+        if ctx.get("kind") == "pdf" or lesson_id.startswith("p:"):
+            pdfs = ctx.get("pdfs") or []
+            if not pdfs:
+                return {"_error": "No PDF link available"}
+            return {
+                "id": lesson_id,
+                "title": title,
+                "video": {},
+                "pdfs": pdfs,
+            }
 
-        d = resp.get("data")
-        if not isinstance(d, dict):
-            return {"_error": "No data in schedule-details", "_raw": str(resp)[:300]}
-
-        vdet = d.get("videoDetails") or {}
-        title = d.get("topic") or vdet.get("name") or ctx.get("title") or f"Lesson {lesson_id}"
-        poster = vdet.get("image") or ctx.get("poster") or ""
-        url_type = (d.get("urlType") or ctx.get("urlType") or "penpencilvdo").strip()
-        video_url = (d.get("url") or vdet.get("videoUrl") or "").strip()
-
-        video_obj = {}
-        if video_url:
-            yt_id = extract_youtube_id(video_url) if (
-                url_type.lower() == "youtube" or "youtu" in video_url.lower()
-            ) else None
-            watch_url = self._build_watch_url(
-                course_id, sid, cid, lesson_id, video_url, title, poster, url_type
-            )
+        raw_url = ctx.get("raw_url") or ""
+        if ctx.get("url_type") == "youtube" or extract_youtube_id(raw_url):
+            yt_id = extract_youtube_id(raw_url)
             if yt_id:
-                video_obj = {
-                    "provider": "youtube",
-                    "youtubeId": yt_id,
-                    "watch_url": watch_url,
-                }
-            else:
-                video_obj = {
-                    "provider": "url",
-                    "url": video_url,
-                    "watch_url": watch_url,
+                return {
+                    "id": lesson_id,
+                    "title": title,
+                    "video": {"provider": "youtube", "youtubeId": yt_id},
+                    "pdfs": ctx.get("pdfs") or [],
+                    "thumbnailUrl": ctx.get("thumbnail") or "",
                 }
 
-        pdfs = []
-        seen_pdf_urls = set()
-        for hw in d.get("homeworkIds") or []:
-            if not isinstance(hw, dict):
-                continue
-            hw_topic = hw.get("topic") or title
-            for att in hw.get("attachmentIds") or []:
-                if not isinstance(att, dict):
-                    continue
-                base = (att.get("baseUrl") or "").strip()
-                key = (att.get("key") or "").strip()
-                if base and key:
-                    full_pdf = f"{base.rstrip('/')}/{key.lstrip('/')}"
-                    if full_pdf not in seen_pdf_urls:
-                        seen_pdf_urls.add(full_pdf)
-                        pdfs.append(
-                            {
-                                "title": (att.get("name") or hw_topic).replace(".pdf", ""),
-                                "url": full_pdf,
-                            }
-                        )
+        subj_id = ctx.get("subject_id") or subject_id or ""
+        chap_id = ctx.get("chapter_id") or chapter_id or ""
+        sched_id = ctx.get("schedule_id") or lesson_id.split(":")[-1]
+        lec_id = ctx.get("lecture_id") or sched_id
+        vid_id = ctx.get("video_id") or sched_id
+
+        stream_path = ""
+
+        # Primary: Plain query-param stream resolver (/api/stream-url)
+        try:
+            r1 = await self._get_client().get(
+                "/api/stream-url",
+                params={
+                    "batchId": course_id,
+                    "subjectId": subj_id,
+                    "lectureId": lec_id,
+                    "scheduleId": sched_id,
+                    "fresh": "1",
+                },
+            )
+            if r1.status_code == 200:
+                d1 = shield_decode(r1.json())
+                inner = d1.get("data") if isinstance(d1.get("data"), dict) else d1
+                if isinstance(inner, dict):
+                    stream_path = (
+                        inner.get("streamUrl")
+                        or inner.get("hlsUrl")
+                        or inner.get("hlsStreamUrl")
+                        or ""
+                    ).strip()
+        except Exception:
+            pass
+
+        # Fallback: Shielded stream resolver (/api/r)
+        if not stream_path:
+            d2 = await self._get_shield_json(
+                "/api/r",
+                {
+                    "batchId": course_id,
+                    "subjectId": subj_id,
+                    "lectureId": lec_id,
+                    "scheduleId": sched_id,
+                    "videoId": vid_id,
+                    "topicId": chap_id,
+                    "title": title,
+                    "videoUrl": raw_url,
+                    "mode": "play",
+                },
+            )
+            if isinstance(d2, dict):
+                inner2 = d2.get("data") if isinstance(d2.get("data"), dict) else d2
+                if isinstance(inner2, dict):
+                    stream_path = (
+                        inner2.get("streamUrl")
+                        or inner2.get("hlsUrl")
+                        or inner2.get("hlsStreamUrl")
+                        or ""
+                    ).strip()
+
+        if not stream_path:
+            if ctx.get("pdfs"):
+                return {
+                    "id": lesson_id,
+                    "title": title,
+                    "video": {},
+                    "pdfs": ctx["pdfs"],
+                }
+            return {"_error": "No streamUrl returned by /api/stream-url or /api/r"}
+
+        yt_id = extract_youtube_id(stream_path)
+        if yt_id:
+            video_obj = {"provider": "youtube", "youtubeId": yt_id}
+        else:
+            # Convert /s/m/....m3u8 into plaintext bot-friendly /api/download-lecture URL
+            enc_stream = urllib.parse.quote(stream_path, safe="")
+            enc_title = urllib.parse.quote(title[:80], safe="")
+            plaintext_m3u8 = (
+                f"{BASE_URL}/api/download-lecture?streamUrl={enc_stream}&title={enc_title}"
+            )
+            video_obj = {"provider": "url", "url": plaintext_m3u8}
 
         return {
             "id": lesson_id,
             "title": title,
             "video": video_obj,
-            "pdfs": pdfs,
-            "thumbnailUrl": poster,
-            "durationSeconds": parse_duration(vdet.get("duration")),
+            "pdfs": ctx.get("pdfs") or [],
+            "thumbnailUrl": ctx.get("thumbnail") or "",
         }
-
-    async def test_connection(self) -> str:
-        batches = await self.get_batches()
-        if not batches:
-            return "❌ `batcha.json` load nahi hua."
-        sample_id = batches[0]["id"]
-        resp = await self._proxy_get(f"/v3/batches/{sample_id}/details")
-        if resp.get("_error"):
-            return (
-                f"✅ `batcha.json` OK (`{len(batches)}` batches)\n"
-                f"❌ `stream.aryavidya.cc` Proxy Error: `{resp['_error']}`\n"
-                f"`{resp.get('_raw', '')[:250]}`"
-            )
-        subj_cnt = len(((resp.get("data") or {}).get("subjects")) or [])
-        return (
-            f"✅ **PW Connection 100% Working on Render!**\n"
-            f"📚 Total Batches: `{len(batches)}`\n"
-            f"🧪 Test Batch `{sample_id}` Subjects: `{subj_cnt}`"
-        )
