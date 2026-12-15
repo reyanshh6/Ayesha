@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+downloads/
+*.session
+*.session-journal
+.DS_Store

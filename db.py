@@ -13,7 +13,7 @@ DEFAULT_STATE = {
         "default_chat": 0,
         "mode": "all",
         "quality": "480p",
-        "workers": 2,
+        "workers": 4,
         "footer": "",
         "global_topics": False,
         "watch_hours": 4,
@@ -181,7 +181,7 @@ class TelegramDB:
                     media=InputMediaDocument(
                         buf,
                         caption=(
-                            f"StudyBee Turbo v4.0 DB | Batches: {len(self.data['done'])} "
+                            f"StudyBee Turbo v5.1 DB | Batches: {len(self.data['done'])} "
                             f"| Videos: {self.data.get('stats', {}).get('total_videos', 0)} "
                             f"| Failed: {len(self.data['failed'])}"
                         ),
@@ -191,7 +191,7 @@ class TelegramDB:
                 sent = await client.send_document(
                     chat_id=self.db_channel_id,
                     document=buf,
-                    caption="StudyBee Turbo v4.0 DB Sync",
+                    caption="StudyBee Turbo v5.1 DB Sync",
                 )
                 self.state_msg_id = sent.id
                 try:
